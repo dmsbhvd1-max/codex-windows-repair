@@ -189,7 +189,7 @@ jobs:
           git -C .. apply --check (Join-Path $inputs 'capture.patch')
           git -C .. apply (Join-Path $inputs 'capture.patch')
           Copy-Item (Join-Path $inputs 'retained_backend_tests.rs') windows-sandbox-rs/src/retained_backend_tests.rs
-          Add-Content windows-sandbox-rs/src/lib.rs "`n#[cfg(all(test, windows))]`nmod retained_backend_tests;"
+          [IO.File]::AppendAllText((Join-Path (Get-Location).Path 'windows-sandbox-rs/src/lib.rs'), "`n#[cfg(all(test, windows))]`nmod retained_backend_tests;`n", [Text.UTF8Encoding]::new($false))
           git diff --check
           $expected = @('codex-rs/core/src/exec.rs','codex-rs/windows-sandbox-rs/src/elevated_impl.rs','codex-rs/windows-sandbox-rs/src/lib.rs','codex-rs/Cargo.lock')
           if (@(Compare-Object $expected @(git -C .. diff --name-only)).Count -ne 0) { throw 'Unexpected patched source paths' }
