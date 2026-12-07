@@ -1,0 +1,187 @@
+name: Qualify one new finite Windows capture attribution test
+on:
+  push:
+    branches: [recovery-20261207]
+    paths:
+      - m1-test-only.patch
+      - m1_retained_backend_tests.rs
+      - m1_case.rs
+      - m1_capture_observation.rs
+      - m1_observe.rs
+      - m1_capture_child.rs
+      - qualify_m1_capture.ps1
+      - .github/workflows/windows-m1-attribution.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: windows-single-m1-attribution
+  cancel-in-progress: false
+jobs:
+  m1:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
+      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Bind a fresh standard hosted job and exact public sources
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:ImageVersion -ne '20261129.326.1') { throw 'Fresh approved hosted job required' }
+          if ($env:CODEX_WINDOWS_REGISTERED_CORE -or $env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY) { throw 'Registered runtime excluded' }
+          $inputs=Join-Path $env:RUNNER_TEMP 'm1-public-inputs'
+          $evidence=Join-Path $env:RUNNER_TEMP 'm1-evidence'
+          if ((Test-Path $inputs) -or (Test-Path $evidence)) { throw 'Fresh paths required' }
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          git init $inputs
+          git -C $inputs config core.autocrlf false
+          git -C $inputs remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -C $inputs fetch --depth=1 origin $env:GITHUB_SHA
+          git -C $inputs checkout --detach FETCH_HEAD
+          if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Input commit changed' }
+          $pins=@{
+            'capture.patch'='3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf'
+            'release-lock.patch'='d12d30883acab0b1cd4b8c842bfb042b2892b04cc06335497f1beefaed39eef2'
+            'm1-test-only.patch'='74c210642155a264040529aea9298a2b1ee3908c3cd1cc816a3d25e4216d719f'
+            'm1_retained_backend_tests.rs'='d1ff3fdc0f58cee31b8daeadd6713959c46d38785e4ff265b14a7ebdf16adbb0'
+            'm1_case.rs'='f1ac1b9125803ed97be60dbd15ffae0adb42bdd8e218f5329711d7d6df723e5d'
+            'm1_capture_observation.rs'='950f391ec9303e2355978c0036eec7d507e70f3c47eb5fa2ec3d525a5f730c0a'
+            'm1_observe.rs'='6da2cfa6b8ef2b23eba6f867c58e1196934ac750464059c988591afd2192054d'
+            'm1_capture_child.rs'='2d31fa65432e66ed10af291df5917d3c17ec1e77dac46d83d6edeedbaa253fb5'
+            'qualify_m1_capture.ps1'='83fba46f95e77e81d9193b5190644ef9f1d8298ab16ea9a6e32c7c554ba952ca'
+          }
+          foreach($leaf in $pins.Keys) {
+            $p=Join-Path $inputs $leaf
+            if ((Get-Item $p).Length -gt 65536 -or (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$leaf]) { throw 'Exact public input mismatch' }
+          }
+          if ((git -C $inputs hash-object UPSTREAM-LICENSE) -ne '4606e72e042564097e8780d66c1d4dcb611869bd') { throw 'Upstream license identity mismatch' }
+          Copy-Item (Join-Path $inputs 'UPSTREAM-LICENSE') (Join-Path $evidence 'UPSTREAM-LICENSE')
+          git init .
+          git config core.autocrlf false
+          git remote add origin https://github.com/openai/codex.git
+          git fetch --depth=1 origin 740e5af33c71225640e0c1c1555c514c2c93ab74
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne '740e5af33c71225640e0c1c1555c514c2c93ab74' -or (git hash-object codex-rs/rust-toolchain.toml) -ne '910c65114ec128a8317ee8257428451f3cd28230' -or (git hash-object codex-rs/Cargo.lock) -ne '95b790c8ad8c10e367222159e8b13517c5ce31bf') { throw 'Upstream identity changed' }
+          foreach($leaf in @('capture.patch','m1-test-only.patch','release-lock.patch')) {
+            git apply --check (Join-Path $inputs $leaf)
+            git apply (Join-Path $inputs $leaf)
+          }
+          if ((Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb' -or (Get-FileHash codex-rs/windows-sandbox-rs/src/lib.rs -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'ed6bfc4d25d51026a930c3446b4c9781072c740ac202b6e9439fe524bd850afd') { throw 'Assembled source changed' }
+          $expected=@('codex-rs/Cargo.lock','codex-rs/core/src/exec.rs','codex-rs/windows-sandbox-rs/src/elevated_impl.rs','codex-rs/windows-sandbox-rs/src/lib.rs')
+          if (@(Compare-Object $expected @(git diff --name-only)).Count -ne 0) { throw 'Unexpected product diff' }
+          git diff --check
+          $dest='codex-rs/windows-sandbox-rs/src'
+          Copy-Item (Join-Path $inputs 'm1_retained_backend_tests.rs') (Join-Path $dest 'retained_backend_tests.rs')
+          foreach($leaf in @('m1_case.rs','m1_capture_observation.rs','m1_observe.rs')) { Copy-Item (Join-Path $inputs $leaf) (Join-Path $dest $leaf) }
+          $untracked=@('codex-rs/windows-sandbox-rs/src/retained_backend_tests.rs','codex-rs/windows-sandbox-rs/src/m1_case.rs','codex-rs/windows-sandbox-rs/src/m1_capture_observation.rs','codex-rs/windows-sandbox-rs/src/m1_observe.rs')
+          if (@(Compare-Object $untracked @(git ls-files --others --exclude-standard)).Count -ne 0) { throw 'Unexpected test source paths' }
+          [ordered]@{status='M1_INPUTS_VERIFIED';input_commit=$env:GITHUB_SHA;upstream_commit='740e5af33c71225640e0c1c1555c514c2c93ab74';run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageVersion;source_pins=$pins;retained_tests_repeated=$false;product_build_started=$false;installation_qualified=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $evidence 'inputs.json') -Encoding utf8
+          "M1_INPUTS=$inputs" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Verify the retained Rust compiler identity
+        working-directory: codex-rs
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component rust-src
+          $version=@(rustc +1.95.0-x86_64-pc-windows-msvc -vV)
+          if ($version -notcontains 'release: 1.95.0' -or $version -notcontains 'host: x86_64-pc-windows-msvc' -or $version -notcontains 'commit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860') { throw 'Compiler identity mismatch' }
+          $version | Set-Content (Join-Path $env:RUNNER_TEMP 'm1-evidence/rustc.txt') -Encoding utf8
+          cargo +1.95.0-x86_64-pc-windows-msvc -V | Set-Content (Join-Path $env:RUNNER_TEMP 'm1-evidence/cargo.txt') -Encoding utf8
+      - name: Configure pinned upstream MSVC environment
+        uses: ./.github/actions/setup-msvc-env
+        with:
+          target: x86_64-pc-windows-msvc
+      - name: Reuse the corrected verified helper artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows-capture-helpers-47897726534-1
+          run-id: 47897726534
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/m1-helpers
+      - name: Compile only the new instrumented test crate and finite producer
+        timeout-minutes: 90
+        working-directory: codex-rs
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $evidence=Join-Path $env:RUNNER_TEMP 'm1-evidence'
+          $helpers=Join-Path $env:RUNNER_TEMP 'm1-helpers'
+          $receipt=Join-Path $helpers 'helper-build-receipt.json'
+          if ((Get-FileHash $receipt -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27') { throw 'Helper receipt changed' }
+          $build=Get-Content $receipt -Raw | ConvertFrom-Json
+          if ($build.run_id -ne '47897726534' -or $build.input_commit -ne 'c762b455c21aee1cc13bf32f883a0ee16ef6c5e5' -or $build.status -ne 'BUILT_HELPERS_WITH_RETAINED_TESTS' -or $build.files.Count -ne 4) { throw 'Helper provenance mismatch' }
+          foreach($entry in $build.files) {
+            $p=Join-Path $helpers "binaries/$($entry.name)"
+            if ((Get-Item $p).Length -ne $entry.bytes -or (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256) { throw 'Frozen helper changed' }
+          }
+          Copy-Item $receipt (Join-Path $evidence 'helper-build-receipt.json')
+          cargo +1.95.0-x86_64-pc-windows-msvc test --locked --release --target x86_64-pc-windows-msvc -p codex-windows-sandbox --lib --no-run 2>&1 | Tee-Object (Join-Path $evidence 'compile.log')
+          if ($LASTEXITCODE -ne 0) { throw 'New test compilation failed' }
+          $bins=@(Get-ChildItem target/x86_64-pc-windows-msvc/release/deps/codex_windows_sandbox-*.exe -File)
+          if ($bins.Count -ne 1) { throw 'Ambiguous new test executable' }
+          $stage=Join-Path $env:RUNNER_TEMP 'm1-test-stage'
+          if (Test-Path $stage) { throw 'Fresh executable stage required' }
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          $resources=Join-Path $stage 'codex-resources'
+          New-Item -ItemType Directory -Path $resources | Out-Null
+          $exe=Join-Path $stage $bins[0].Name
+          Copy-Item $bins[0].FullName $exe
+          $pins=@{
+            'codex-command-runner.exe'='7157d5fa65113679e542ad531df7d1280d0adbfa5f7b923cd87a4b28a2c2bab5'
+            'codex-windows-sandbox-setup.exe'='e7890ce02789d3f679e25fbdb04e205b53e5de29c9c3d4cdd389d09242fce505'
+          }
+          foreach($leaf in $pins.Keys) {
+            Copy-Item (Join-Path $helpers "binaries/$leaf") (Join-Path $resources $leaf)
+            if ((Get-FileHash (Join-Path $resources $leaf) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$leaf]) { throw 'Staged helper mismatch' }
+          }
+          $child=Join-Path $resources 'm1-capture-child.exe'
+          rustc +1.95.0-x86_64-pc-windows-msvc --edition=2024 --target x86_64-pc-windows-msvc -O -C debuginfo=line-tables-only (Join-Path $env:M1_INPUTS 'm1_capture_child.rs') -o $child
+          if ($LASTEXITCODE -ne 0) { throw 'Finite producer compilation failed' }
+          $files=@($exe,$child,(Join-Path $resources 'codex-command-runner.exe'),(Join-Path $resources 'codex-windows-sandbox-setup.exe'))
+          $identities=@($files | ForEach-Object { [ordered]@{relative_path=[IO.Path]::GetRelativePath($stage,$_);bytes=(Get-Item $_).Length;sha256=(Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant()} })
+          $identities | ConvertTo-Json | Set-Content (Join-Path $evidence 'executables.json') -Encoding utf8
+          if (@(Get-ChildItem $stage -File).Count -ne 1 -or @(Get-ChildItem $resources -Filter '*.exe').Count -ne 3) { throw 'Unexpected executable stage' }
+          $retained=Join-Path $evidence 'synthetic-test-binaries'
+          New-Item -ItemType Directory -Path $retained | Out-Null
+          Copy-Item $exe $retained
+          Copy-Item $child $retained
+          "M1_TEST_EXE=$exe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Execute exactly one finite M1 test with no repeat
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference='Stop'
+          & (Join-Path $env:M1_INPUTS 'qualify_m1_capture.ps1') -Mode Run
+          if ($LASTEXITCODE -ne 0) { throw 'M1 runner failed' }
+      - name: Collect structural result even after test failure
+        if: always() && env.M1_INPUTS != ''
+        run: |
+          & (Join-Path $env:M1_INPUTS 'qualify_m1_capture.ps1') -Mode Collect
+          if ($LASTEXITCODE -ne 0) { throw 'M1 qualification did not pass' }
+      - name: Preserve only named public synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-m1-attribution-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/m1-evidence/UPSTREAM-LICENSE
+            ${{ runner.temp }}/m1-evidence/inputs.json
+            ${{ runner.temp }}/m1-evidence/rustc.txt
+            ${{ runner.temp }}/m1-evidence/cargo.txt
+            ${{ runner.temp }}/m1-evidence/helper-build-receipt.json
+            ${{ runner.temp }}/m1-evidence/compile.log
+            ${{ runner.temp }}/m1-evidence/executables.json
+            ${{ runner.temp }}/m1-evidence/discovery.json
+            ${{ runner.temp }}/m1-evidence/started.json
+            ${{ runner.temp }}/m1-evidence/exit.json
+            ${{ runner.temp }}/m1-evidence/result.json
+            ${{ runner.temp }}/m1-evidence/synthetic-test-binaries/*.exe
+          if-no-files-found: warn
+          retention-days: 7

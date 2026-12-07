@@ -1,0 +1,40 @@
+//! Inactive M1 test-only hook. Include at crate root behind cfg(all(test, windows)).
+#[path = "m1_observe.rs"]
+mod observe;
+use std::{cell::RefCell, io};
+use windows_sys::Win32::Foundation::HANDLE;
+pub(crate) use observe::JobObservation;
+type Slots = [Option<io::Result<JobObservation>>; 3];
+thread_local! {
+    static ACTIVE: RefCell<Option<Slots>> = const { RefCell::new(None) };
+}
+struct Reset;
+impl Drop for Reset {
+    fn drop(&mut self) { ACTIVE.with(|s| { *s.borrow_mut() = None; }); }
+}
+pub(crate) fn with_observation<T>(f: impl FnOnce() -> T) -> (T, Slots) {
+    ACTIVE.with(|s| {
+        let mut slot = s.borrow_mut();
+        assert!(slot.is_none(), "nested M1 observation");
+        *slot = Some(std::array::from_fn(|_| None));
+    });
+    let _reset = Reset;
+    let value = f();
+    let slots = ACTIVE.with(|s| s.borrow_mut().take().expect("M1 slots"));
+    (value, slots)
+}
+// Only invoked synchronously at existing handle-lifetime anchors; never waits or mutates.
+pub(crate) unsafe fn sample(index: usize, job: HANDLE, root: Option<HANDLE>) {
+    let _ = ACTIVE.try_with(|s| {
+        if let Ok(mut slot) = s.try_borrow_mut() {
+            if let Some(place) = slot.as_mut().and_then(|x| x.get_mut(index)) {
+                if place.is_none() {
+                    *place = Some(unsafe { observe::observe_held_job(job, root) });
+                }
+            }
+        }
+    });
+}
+pub(crate) fn host_private_commit() -> io::Result<usize> {
+    observe::host_private_commit()
+}

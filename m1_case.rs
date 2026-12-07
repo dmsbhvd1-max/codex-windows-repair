@@ -1,0 +1,107 @@
+//! Inactive M1-only case V5. Include as a child module of retained_backend_tests.
+//! Preserve disposable directories if capture unwinds or Job settlement is unknown.
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
+use crate::m1_capture_observation as obs;
+
+#[test]
+fn legacy_m1_simultaneous_capture_attribution() {
+    require_disposable_runner();
+    require_staged_helpers();
+    let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
+    let home = tempfile::tempdir().expect("fresh home");
+    let workspace = tempfile::tempdir().expect("fresh workspace");
+    let root = dunce::canonicalize(workspace.path()).expect("workspace");
+    let exe = std::env::current_exe().expect("test exe");
+    let child = root.join("m1-capture-child.exe");
+    std::fs::copy(exe.parent().unwrap().join("codex-resources/m1-capture-child.exe"), &child)
+        .expect("verified staged M1 child");
+    let roots = vec![AbsolutePathBuf::from_absolute_path(&root).unwrap()];
+    let profile = PermissionProfile::workspace_write().materialize_project_roots_with_workspace_roots(&roots);
+    // Disarm implicit TempDir deletion before the child can be launched. Explicit
+    // deletion below is allowed only after the held Job reports settled.
+    let home = home.keep();
+    let workspace = workspace.keep();
+    let done = AtomicBool::new(false);
+    let (tx, rx) = sync_channel(1);
+    let ((capture, slots), (baseline, peak, active_peak, during, failures)) = std::thread::scope(|scope| {
+        let done_ref = &done;
+        let sample_root = &root;
+        let sampler = scope.spawn(move || {
+            let baseline = obs::host_private_commit().ok();
+            let mut peak = baseline.unwrap_or(0);
+            let mut active_peak: Option<usize> = None;
+            let mut during = 0u32;
+            let mut failures = u32::from(baseline.is_none());
+            let _ = tx.send(());
+            for _ in 0..300 {
+                if done_ref.load(Ordering::Acquire) { break; }
+                let active_before = sample_root.join("m1-start").is_file() && !sample_root.join("m1-ready").is_file();
+                match obs::host_private_commit() {
+                    Ok(n) => {
+                        peak = peak.max(n);
+                        let active_after = sample_root.join("m1-start").is_file() && !sample_root.join("m1-ready").is_file();
+                        if active_before && active_after {
+                            during += 1;
+                            active_peak = Some(active_peak.map_or(n, |old| old.max(n)));
+                        }
+                    }
+                    Err(_) => failures += 1,
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            (baseline, peak, active_peak, during, failures)
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("sampler baseline");
+        let value = obs::with_observation(|| crate::run_windows_sandbox_capture_with_filesystem_overrides_capped(
+            &profile, &roots, &home,
+            vec![child.to_string_lossy().into_owned(), "m1-simultaneous".into(), root.to_string_lossy().into_owned()],
+            &root, HashMap::new(), Some(20_000), None, &[], &[], Some(65_536),
+        ));
+        done.store(true, Ordering::Release);
+        (value, sampler.join().expect("sampler"))
+    });
+    let after = obs::host_private_commit().ok();
+    let ready = root.join("m1-ready").is_file();
+    // Do not claim cleanup if held-Job accounting is missing or nonzero.
+    let settled = slots[0].as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| s.root_is_member == Some(true))
+        && slots[2].as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| s.active_processes == 0);
+    // Report settlement before assertions, but keep evidence until ALL checks pass.
+    println!("M1_PRECHECK held_job_settled={settled} ready={ready} cleanup_not_attempted=true");
+    // Emit only structural status, even if an assertion subsequently fails.
+    // No paths, command data, or raw process output are published.
+    println!("M1_OBSERVATION_STATUS before={} exit={} drained={} baseline={} after={} active={} active_samples={} failures={}",
+        slots[0].as_ref().is_some_and(|r| r.is_ok()),
+        slots[1].as_ref().is_some_and(|r| r.is_ok()),
+        slots[2].as_ref().is_some_and(|r| r.is_ok()),
+        baseline.is_some(), after.is_some(), active_peak.is_some(), during, failures);
+    assert!(settled && ready, "M1 settlement or producer marker missing");
+    assert!(capture.is_ok(), "M1 capture failed; diagnostics withheld");
+    let capture = capture.unwrap_or_else(|_| unreachable!());
+    assert_eq!(capture.exit_code, 23);
+    assert!(!capture.timed_out);
+    assert_eq!(capture.stdout.len(), 65_536);
+    assert_eq!(capture.stderr.len(), 65_536);
+    assert!(capture.stdout.iter().enumerate().all(|(i,b)| *b == (i%256) as u8));
+    assert!(capture.stderr.iter().enumerate().all(|(i,b)| *b == 255-(i%256) as u8));
+    assert!(baseline.is_some() && after.is_some() && active_peak.is_some() && during > 0 && failures == 0, "M1 host observation incomplete");
+    let [a,b,c] = slots.map(|s| s.and_then(|r| r.ok()).expect("M1 held job observation unavailable"));
+    // A capture-host sample cannot be attributed outside this Job unless all
+    // three observations explicitly establish nonmembership.
+    let outside_job = !a.capture_host_is_member && !b.capture_host_is_member && !c.capture_host_is_member;
+    println!("M1_ATTRIBUTION capture_host_outside_held_job={outside_job}");
+    assert!(outside_job, "M1 outside-Job host attribution unestablished");
+    assert_eq!(a.root_is_member, Some(true));
+    assert_eq!(b.root_is_member, Some(true));
+    assert_eq!(c.root_is_member, None);
+    assert_eq!(c.active_processes, 0);
+    println!("M1_MEASUREMENT baseline={} sampled_peak={} active_interval_sampled_peak={} after={} active_interval_samples={} before={a:?} exit={b:?} drained={c:?}",
+        baseline.unwrap(), peak, active_peak.unwrap(), after.unwrap(), during);
+    // Only a fully qualified observation may remove these two fixture-owned trees.
+    // A failing assertion above leaves both paths available for failure collection.
+    let w = std::fs::remove_dir_all(&workspace).is_ok();
+    let h = std::fs::remove_dir_all(&home).is_ok();
+    println!("M1_DISPOSITION held_job_settled={settled} directories_removed={} ready={ready}", w && h);
+    assert!(w && h, "M1 owned directory cleanup failed");
+}

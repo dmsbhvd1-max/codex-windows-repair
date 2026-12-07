@@ -1,0 +1,46 @@
+diff --git a/codex-rs/windows-sandbox-rs/src/lib.rs b/codex-rs/windows-sandbox-rs/src/lib.rs
+--- a/codex-rs/windows-sandbox-rs/src/lib.rs
++++ b/codex-rs/windows-sandbox-rs/src/lib.rs
+@@ -884,6 +884,10 @@
+         let pi = created.process_info;
+         let job = Arc::clone(&created.job);
+         let _desktop = created;
++        #[cfg(test)]
++        unsafe {
++            crate::m1_capture_observation::sample(0, std::os::windows::io::AsRawHandle::as_raw_handle(&*job) as _, Some(pi.hProcess));
++        }
+ 
+         unsafe {
+             CloseHandle(in_r);
+@@ -957,6 +961,10 @@
+                 GetExitCodeProcess(pi.hProcess, &mut exit_code_u32);
+             }
+         }
++        #[cfg(test)]
++        unsafe {
++            crate::m1_capture_observation::sample(1, std::os::windows::io::AsRawHandle::as_raw_handle(&*job) as _, Some(pi.hProcess));
++        }
+         if timed_out || cancelled {
+             if let Err(job_err) = job.terminate() {
+                 log_note(
+@@ -993,6 +1001,10 @@
+         }
+         let _ = t_out.join();
+         let _ = t_err.join();
++        #[cfg(test)]
++        unsafe {
++            crate::m1_capture_observation::sample(2, std::os::windows::io::AsRawHandle::as_raw_handle(&*job) as _, None);
++        }
+         let stdout = rx_out.recv().unwrap_or_default();
+         let stderr = rx_err.recv().unwrap_or_default();
+         let exit_code = if timed_out {
+@@ -1162,3 +1174,9 @@
+         bail!("Windows sandbox is only available on Windows")
+     }
+ }
++
++#[cfg(all(test, windows))]
++mod retained_backend_tests;
++
++#[cfg(all(test, windows))]
++mod m1_capture_observation;
