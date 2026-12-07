@@ -1,0 +1,60 @@
+name: Windows private-volume quota probe
+on:
+  push:
+    branches: [recovery-20261207]
+    paths:
+      - qualify_ntfs_quota.ps1
+      - .github/workflows/windows-quota-probe.yml
+permissions:
+  contents: read
+concurrency:
+  group: windows-private-volume-quota-probe
+  cancel-in-progress: false
+jobs:
+  quota:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Verify the exact public finite probe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable public runner identity required' }
+          $inputs = Join-Path $env:RUNNER_TEMP 'quota-public-inputs'
+          if (Test-Path -LiteralPath $inputs) { throw 'Fresh source checkout required' }
+          git init $inputs
+          git -C $inputs config core.autocrlf false
+          git -C $inputs remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -C $inputs fetch --depth=1 origin $env:GITHUB_SHA
+          git -C $inputs checkout --detach FETCH_HEAD
+          if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Source commit mismatch' }
+          $probe = Join-Path $inputs 'qualify_ntfs_quota.ps1'
+          $hash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '706cefbb72a542573813f63970b5b144204edca5c403c6e11d84a4ef4ca13323') { throw 'Probe source mismatch' }
+          $tokens = $null
+          $errors = $null
+          [Management.Automation.Language.Parser]::ParseFile($probe,[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -ne 0) { throw 'Probe PowerShell parse failure; no disk operation attempted' }
+          $runtimeFiles = @((Get-Process -Id $PID).Path, "$env:SystemRoot/System32/diskpart.exe", "$env:SystemRoot/System32/dskquota.dll", "$env:SystemRoot/System32/kernel32.dll")
+          $pins = @($runtimeFiles | ForEach-Object { [ordered]@{name=[IO.Path]::GetFileName($_);bytes=(Get-Item -LiteralPath $_).Length;sha256=(Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()} })
+          [ordered]@{input_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;probe_sha256=$hash;runner_image=$env:ImageVersion;powershell=$PSVersionTable.PSVersion.ToString();runtime_files=$pins;full_loaded_dependency_custody_proved=$false;original_host_tested=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $env:RUNNER_TEMP 'quota-source-identities.json') -Encoding utf8
+          "QUOTA_PROBE=$probe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run four finite cases on one fresh owned virtual disk
+        timeout-minutes: 8
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:QUOTA_PROBE
+      - name: Preserve only synthetic result and public runtime identities
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-quota-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/quota-evidence/quota-result.json
+            ${{ runner.temp }}/quota-source-identities.json
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,276 @@
+# Finite native quota observations on one newly created disposable CI disk.
+# This is not original-host isolation, controller admission or deployment.
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+Set-StrictMode -Version Latest
+$failureCode = $null
+$lastObservation = $null
+
+function RequireProbe([bool]$condition, [string]$code) {
+    if (-not $condition) { $script:failureCode = $code; throw $code }
+}
+RequireProbe ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:RUNNER_OS -eq 'Windows') 'HOSTED_WINDOWS_ONLY'
+RequireProbe ($env:GITHUB_REPOSITORY -eq 'dmsbhvd1-max/codex-windows-repair' -and $env:GITHUB_REF -eq 'refs/heads/recovery-20261207') 'EXACT_REPOSITORY_BRANCH'
+RequireProbe ($env:GITHUB_RUN_ID -match '^[0-9]+$' -and $env:GITHUB_RUN_ATTEMPT -match '^[0-9]+$') 'RUN_IDENTITY'
+RequireProbe ($env:RUNNER_TEMP -match '^[A-Za-z]:\\[A-Za-z0-9_\\.-]+$') 'TEMP_PATH_SHAPE'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+RequireProbe ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'HOSTED_ADMIN_REQUIRED'
+RequireProbe ($identity.User.Value -notmatch '-500$' -and $identity.User.Value -ne 'S-1-5-32-544') 'NON_BUILTIN_OWNER_REQUIRED'
+$probeRoot = Join-Path $env:RUNNER_TEMP "quota-fixture-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+$evidence = Join-Path $env:RUNNER_TEMP 'quota-evidence'
+RequireProbe (-not (Test-Path -LiteralPath $probeRoot) -and -not (Test-Path -LiteralPath $evidence)) 'FRESH_NAMESPACE_ONLY'
+[IO.Directory]::CreateDirectory($probeRoot) | Out-Null
+[IO.Directory]::CreateDirectory($evidence) | Out-Null
+$image = Join-Path $probeRoot 'owned-test.vhd'
+$createScript = Join-Path $probeRoot 'create-only.txt'
+$quota = $null
+$quotaUser = $null
+$volumeRoot = $null
+$diskIdentity = $null
+$diskNumber = $null
+$mountAttempted = $false
+$detached = $false
+$removed = $false
+$comReleased = $true
+$success = $false
+$phase = 'COMPILE_FINITE_IO'
+$errorCode = 0
+$cases = [Collections.Generic.List[object]]::new()
+$limit = 2097152L
+
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class FiniteQuotaIo {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetFilePointerEx(SafeFileHandle file, long distance, out long result, uint method);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool WriteFile(SafeFileHandle file, byte[] bytes, uint count, out uint written, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool FlushFileBuffers(SafeFileHandle file);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetEndOfFile(SafeFileHandle file);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DeviceIoControl(SafeFileHandle file, uint code, byte[] input, uint inputSize, IntPtr output, uint outputSize, out uint returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetCompressedFileSizeW(string path, out uint high);
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetDiskFreeSpaceExW(string root, out ulong availableToCaller, out ulong total, out ulong totalFree);
+    static SafeFileHandle Open(string path) {
+        var h=CreateFileW(path,0xc0000000,0,IntPtr.Zero,3,0,IntPtr.Zero);
+        if(h.IsInvalid) { int e=Marshal.GetLastWin32Error(); h.Dispose(); throw new System.ComponentModel.Win32Exception(e); }
+        return h;
+    }
+    public static int Write(string path, long offset, int count) {
+        if(offset<0 || offset>2097152 || count<1 || count>1048576) throw new ArgumentOutOfRangeException();
+        using(var h=Open(path)) {
+            long position; uint written;
+            if(!SetFilePointerEx(h,offset,out position,0)) return Marshal.GetLastWin32Error();
+            if(!WriteFile(h,new byte[count],(uint)count,out written,IntPtr.Zero)) return Marshal.GetLastWin32Error();
+            if(written!=(uint)count) return -1;
+            if(!FlushFileBuffers(h)) return Marshal.GetLastWin32Error();
+            return 0;
+        }
+    }
+    public static int Length(string path, long length) {
+        if(length<0 || length>2097153) throw new ArgumentOutOfRangeException();
+        using(var h=Open(path)) {
+            long position;
+            if(!SetFilePointerEx(h,length,out position,0)) return Marshal.GetLastWin32Error();
+            if(!SetEndOfFile(h)) return Marshal.GetLastWin32Error();
+            if(!FlushFileBuffers(h)) return Marshal.GetLastWin32Error();
+            return 0;
+        }
+    }
+    public static int Attribute(string path, bool sparse) {
+        using(var h=Open(path)) {
+            // winioctl.h CTL_CODE(FILE_DEVICE_FILE_SYSTEM,49/16,METHOD_BUFFERED,0/3).
+            uint code=sparse ? 0x000900c4u : 0x0009c040u;
+            byte[] input=sparse ? null : new byte[]{1,0}; uint returned;
+            return DeviceIoControl(h,code,input,(uint)(input==null?0:input.Length),IntPtr.Zero,0,out returned,IntPtr.Zero) ? 0 : Marshal.GetLastWin32Error();
+        }
+    }
+    public static long Allocated(string path) {
+        uint high; uint low=GetCompressedFileSizeW(path,out high);
+        if(low==0xffffffff) { int error=Marshal.GetLastWin32Error(); if(error!=0) throw new System.ComponentModel.Win32Exception(error); }
+        return ((long)high<<32)|low;
+    }
+    public static ulong PhysicalFree(string root) {
+        ulong available, total, free;
+        if(!GetDiskFreeSpaceExW(root,out available,out total,out free)) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return free;
+    }
+}
+'@
+
+function GetOwnedProbeDisk {
+    $found = @(Get-DiskImage -ImagePath $image | Get-Disk)
+    RequireProbe ($found.Count -eq 1) 'ONE_OWNED_DISK'
+    $d = $found[0]
+    RequireProbe ([int]$d.BusType -eq 15 -and $d.Size -eq 67108864 -and -not $d.IsBoot -and -not $d.IsSystem) 'OWNED_VHD_SHAPE'
+    if ($null -ne $diskIdentity) { RequireProbe ($d.UniqueId -eq $diskIdentity -and $d.Number -eq $diskNumber) 'OWNED_DISK_IDENTITY_CHANGED' }
+    return $d
+}
+function RequireOwnedProbeVolume {
+    $d = GetOwnedProbeDisk
+    $p = Get-Partition -DriveLetter $volumeRoot.Substring(0,1)
+    RequireProbe ($p.DiskNumber -eq $d.Number) 'VOLUME_MAPPING_CHANGED'
+}
+function NewOwnedProbeFile([string]$path) {
+    RequireOwnedProbeVolume
+    RequireProbe ($path.StartsWith($volumeRoot, [StringComparison]::OrdinalIgnoreCase)) 'OUTPUT_ROOT'
+    [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None).Dispose()
+    $acl = Get-Acl -LiteralPath $path
+    $acl.SetOwner($identity.User)
+    Set-Acl -LiteralPath $path -AclObject $acl
+    RequireProbe ((Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $identity.User.Value) 'FILE_OWNER_MISMATCH'
+}
+function ReleaseProbeCom([ref]$reference) {
+    $value = $reference.Value
+    $reference.Value = $null
+    if ($null -ne $value) {
+        try { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($value) | Out-Null }
+        catch { $script:comReleased = $false }
+    }
+}
+function GetProbeUsage {
+    $entry = $quota.FindUser($identity.Name)
+    try { $usage = [long]$entry.QuotaUsed } finally { ReleaseProbeCom ([ref]$entry) }
+    RequireProbe $script:comReleased 'COM_RELEASE_FAILED'
+    return $usage
+}
+function RequireProbeQuotaReady {
+    $until = [DateTime]::UtcNow.AddSeconds(30)
+    while ($quota.QuotaFileIncomplete -or $quota.QuotaFileRebuilding) {
+        RequireProbe ([DateTime]::UtcNow -lt $until) 'QUOTA_NOT_READY'
+        Start-Sleep -Milliseconds 100
+    }
+}
+try {
+    $phase = 'CREATE_FRESH_VHD_ONLY'
+    [IO.File]::WriteAllText($createScript,"create vdisk file=`"$image`" maximum=64 type=fixed`r`nexit`r`n")
+    & "$env:SystemRoot\System32\diskpart.exe" /s $createScript | Out-Null
+    RequireProbe ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) 'CREATE_VHD_FAILED'
+    RequireProbe ((Get-Item -LiteralPath $image).Length -ge 67108864 -and (Get-Item -LiteralPath $image).Length -le 68157440) 'VHD_FILE_BOUND'
+    $phase = 'ATTACH_OWNED_VHD'
+    $mountAttempted = $true
+    Mount-DiskImage -ImagePath $image -StorageType VHD -Access ReadWrite -NoDriveLetter | Out-Null
+    $disk = GetOwnedProbeDisk
+    RequireProbe ($disk.PartitionStyle -eq 'RAW') 'FRESH_RAW_DISK_REQUIRED'
+    $diskIdentity = $disk.UniqueId
+    $diskNumber = $disk.Number
+    RequireProbe (-not [string]::IsNullOrWhiteSpace($diskIdentity)) 'DISK_IDENTITY_REQUIRED'
+    $phase = 'FORMAT_ONLY_OWNED_NEW_PARTITION'
+    $disk = Initialize-Disk -InputObject $disk -PartitionStyle GPT -PassThru
+    $verifiedDisk = GetOwnedProbeDisk
+    $partition = New-Partition -DiskNumber $verifiedDisk.Number -UseMaximumSize -AssignDriveLetter
+    RequireProbe ($partition.DiskNumber -eq $diskNumber) 'PARTITION_IDENTITY'
+    $volume = Format-Volume -Partition $partition -FileSystem NTFS -AllocationUnitSize 4096 -NewFileSystemLabel 'quota-fixture' -Confirm:$false
+    $volumeRoot = "$($volume.DriveLetter):\"
+    RequireProbe ($volumeRoot -match '^[A-Za-z]:\\$' -and $volumeRoot -ne ([IO.Path]::GetPathRoot($env:SystemRoot)) -and $volumeRoot -ne ([IO.Path]::GetPathRoot($env:RUNNER_TEMP))) 'PRIVATE_VOLUME_ONLY'
+    RequireOwnedProbeVolume
+    $phase = 'QUOTA_ON_OWNED_VOLUME_ONLY'
+    $quota = New-Object -ComObject Microsoft.DiskQuota.1
+    $quota.Initialize($volumeRoot,$true)
+    $quota.QuotaState = 1
+    RequireProbeQuotaReady
+    $quotaUser = $quota.AddUser($identity.Name)
+    $quotaUser.QuotaThreshold = $limit
+    $quotaUser.QuotaLimit = $limit
+    RequireProbe ($quotaUser.QuotaLimit -eq $limit) 'QUOTA_LIMIT_READBACK'
+    ReleaseProbeCom ([ref]$quotaUser)
+    RequireProbe $comReleased 'COM_RELEASE_FAILED'
+    $quota.QuotaState = 2
+    RequireProbeQuotaReady
+    RequireProbe ($quota.QuotaState -eq 2 -and (GetProbeUsage) -eq 0) 'EXACT_INITIAL_QUOTA_REQUIRED'
+    foreach ($case in @('ordinary_aggregate','alternate_stream','compressed','sparse')) {
+        $phase = "CASE_$case"
+        RequireOwnedProbeVolume
+        RequireProbe ((GetProbeUsage) -eq 0) 'CASE_BASELINE_NOT_ZERO'
+        $first = Join-Path $volumeRoot "$case.bin"
+        $second = Join-Path $volumeRoot "$case-second.bin"
+        NewOwnedProbeFile $first
+        if ($case -eq 'ordinary_aggregate') {
+            NewOwnedProbeFile $second
+            RequireProbe ([FiniteQuotaIo]::Write($first,0,1048576) -eq 0 -and [FiniteQuotaIo]::Write($second,0,1048576) -eq 0) 'WITHIN_LIMIT_WRITE_FAILED'
+            $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
+            $rejected = [FiniteQuotaIo]::Write($second,1048576,1)
+            $logicalBytes = (Get-Item -LiteralPath $first).Length + (Get-Item -LiteralPath $second).Length
+        } elseif ($case -eq 'alternate_stream') {
+            $second = "$first`:probe"
+            [IO.File]::Open($second,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None).Dispose()
+            RequireProbe ([FiniteQuotaIo]::Write($first,0,1048576) -eq 0 -and [FiniteQuotaIo]::Write($second,0,1048576) -eq 0) 'WITHIN_LIMIT_STREAM_WRITE_FAILED'
+            $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
+            $rejected = [FiniteQuotaIo]::Write($second,1048576,1)
+            $logicalBytes = [long](Get-Item -LiteralPath $first -Stream ':$DATA').Length + [long](Get-Item -LiteralPath $first -Stream 'probe').Length
+        } elseif ($case -eq 'compressed') {
+            RequireProbe ([FiniteQuotaIo]::Attribute($first,$false) -eq 0) 'COMPRESSION_FAILED'
+            RequireProbe (((Get-Item -LiteralPath $first).Attributes -band [IO.FileAttributes]::Compressed) -ne 0) 'COMPRESSION_NOT_ACTIVE'
+            RequireProbe ([FiniteQuotaIo]::Write($first,0,1048576) -eq 0 -and [FiniteQuotaIo]::Write($first,1048576,1048576) -eq 0) 'WITHIN_LIMIT_COMPRESSED_WRITE_FAILED'
+            $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
+            $rejected = [FiniteQuotaIo]::Write($first,$limit,1)
+            $logicalBytes = (Get-Item -LiteralPath $first).Length
+        } else {
+            RequireProbe ([FiniteQuotaIo]::Attribute($first,$true) -eq 0) 'SPARSE_FAILED'
+            RequireProbe (((Get-Item -LiteralPath $first).Attributes -band [IO.FileAttributes]::SparseFile) -ne 0) 'SPARSE_NOT_ACTIVE'
+            RequireProbe ([FiniteQuotaIo]::Length($first,$limit) -eq 0) 'WITHIN_LIMIT_SPARSE_LENGTH_FAILED'
+            $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
+            $rejected = [FiniteQuotaIo]::Length($first,$limit+1)
+            $logicalBytes = (Get-Item -LiteralPath $first).Length
+        }
+        $charged = GetProbeUsage
+        $physicalAfter = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
+        $lastObservation = [ordered]@{case=$case;rejection_code=$rejected;logical_bytes=$logicalBytes;charged_bytes=$charged;physical_free_before=$physicalBefore;physical_free_after=$physicalAfter}
+        RequireProbe ($physicalBefore -ge 8388608 -and $physicalAfter -ge 8388608) 'PHYSICAL_DISK_HEADROOM_REQUIRED'
+        RequireProbe ($rejected -in @(39,112)) 'EXPECTED_DISK_FULL_REJECTION_MISSING'
+        RequireProbe ($logicalBytes -eq $limit -and $charged -eq $limit) 'LOGICAL_QUOTA_BOUND_NOT_EXACT'
+        $allocatedBytes = $null
+        if ($case -in @('compressed','sparse')) {
+            $allocatedBytes = [FiniteQuotaIo]::Allocated($first)
+            RequireProbe ($allocatedBytes -ge 0 -and $allocatedBytes -lt $logicalBytes) 'ALLOCATION_DIFFERENCE_NOT_OBSERVED'
+        }
+        $cases.Add([ordered]@{case=$case;status='PASS';limit_bytes=$limit;charged_bytes=$charged;logical_bytes=$logicalBytes;allocated_bytes=$allocatedBytes;physical_free_before=$physicalBefore;physical_free_after=$physicalAfter;overflow_attempt_bytes=1;rejection_code=$rejected})
+        RequireOwnedProbeVolume
+        [IO.File]::Delete($first)
+        if ($case -eq 'ordinary_aggregate') { [IO.File]::Delete($second) }
+        RequireProbe ((GetProbeUsage) -eq 0) 'CASE_USAGE_NOT_RELEASED'
+    }
+    $success = $cases.Count -eq 4
+} catch {
+    $errorCode = $_.Exception.HResult
+    if ($null -eq $failureCode) { $failureCode = 'NATIVE_OR_RUNTIME_EXCEPTION' }
+} finally {
+    ReleaseProbeCom ([ref]$quotaUser)
+    ReleaseProbeCom ([ref]$quota)
+    if ($mountAttempted) {
+        try {
+            Dismount-DiskImage -ImagePath $image -ErrorAction Stop | Out-Null
+            $detached = -not (Get-DiskImage -ImagePath $image).Attached
+        } catch { $detached = $false }
+    }
+    if ($detached -and (Test-Path -LiteralPath $image -PathType Leaf)) {
+        try {
+            [IO.File]::Delete($image)
+            $removed = -not (Test-Path -LiteralPath $image)
+        } catch { $removed = $false }
+    }
+    $result = [ordered]@{
+        status = $(if ($success -and $detached -and $removed -and $comReleased) {'HOSTED_PRIVATE_VOLUME_QUOTA_CASES_PASSED'} else {'FAILED_OR_CLEANUP_UNCERTAIN_NO_RETRY'})
+        source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
+        source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
+        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;last_observation=$lastObservation
+        vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
+        current_owner_system_volume_quota_changed=$false;user_account_created=$false;original_host_tested=$false
+        cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
+        frozen_fixture_admitted=$false;installation_qualified=$false;deployment=$false
+    }
+    $result | ConvertTo-Json -Depth 7 | Set-Content (Join-Path $evidence 'quota-result.json') -Encoding utf8
+}
+if (-not ($success -and $detached -and $removed -and $comReleased)) { throw "QUOTA_PROBE_FAILED_PHASE_$phase" }
+Write-Output 'Four finite private-volume quota cases passed; original-host composition remains unqualified.'
