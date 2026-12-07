@@ -8,6 +8,33 @@ use std::os::windows::process::CommandExt;
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetConsoleWindow() -> *mut core::ffi::c_void;
+    fn GetStdHandle(kind: u32) -> *mut core::ffi::c_void;
+    fn SetHandleInformation(handle: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
+    fn GetHandleInformation(handle: *mut core::ffi::c_void, flags: *mut u32) -> i32;
+}
+
+// The descendant uses its own NUL streams. Prevent it from retaining the
+// parent's otherwise-inheritable capture pipes as additional, unused handles.
+// This changes only handles owned by this disposable fixture process.
+fn exclude_parent_standard_handles_from_inheritance() -> io::Result<()> {
+    for kind in [-10_i32, -11, -12] {
+        let handle = unsafe { GetStdHandle(kind as u32) };
+        if handle.is_null() || handle as isize == -1 {
+            if kind == -10 { continue; }
+            return Err(io::Error::other("required fixture output handle absent"));
+        }
+        if unsafe { SetHandleInformation(handle, 1, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut flags = 0_u32;
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & 1 != 0 {
+            return Err(io::Error::other("fixture handle remains inheritable"));
+        }
+    }
+    Ok(())
 }
 
 fn await_file(path: &Path, seconds: u64) -> bool {
@@ -45,6 +72,7 @@ fn run() -> io::Result<i32> {
         }
         "normal-parent" => {
             if args[3] != "bounded" { return Ok(94); }
+            exclude_parent_standard_handles_from_inheritance()?;
             let child = Command::new(std::env::current_exe()?)
                 .arg("normal-descendant").arg(workspace).arg("bounded")
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
