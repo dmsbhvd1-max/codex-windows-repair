@@ -35,7 +35,7 @@ jobs:
           import hashlib, os
           from pathlib import Path
           p = Path(os.environ['RUNNER_TEMP']) / 'transfer-public-inputs'
-          assert hashlib.sha256((p / 'verify_and_split_build.py').read_bytes()).hexdigest() == '50805a0b07f8211490d99ab38b0dff685e42ef04733eca79e295b2d82f94e1f5'
+          assert hashlib.sha256((p / 'verify_and_split_build.py').read_bytes()).hexdigest() == 'b8e793af0c2adb695597fb458ebbf4730219fd004b02e0da66a7a8d09238346d'
           assert hashlib.sha256((p / 'verify_symbols.py').read_bytes()).hexdigest() == '253d4a86abba26ebb61c412c196133ff7aa809379f0bb3f7434782521797091c'
           PY
       - name: Verify original archive and create four bounded parts

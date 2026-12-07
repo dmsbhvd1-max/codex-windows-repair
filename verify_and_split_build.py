@@ -14,11 +14,11 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-ARCHIVE_BYTES = 886654842
-ARCHIVE_SHA256 = "560ccaec3899a6791dd3ca2b55df3fa0074cbb7a1e65d06dfef9287d30fa9fd4"
-SOURCE_RUN = 47803813601
-SOURCE_ARTIFACT = 16065034636
-SOURCE_COMMIT = "62cfda7bf2feed623234143f961ce97f03eb06af"
+ARCHIVE_BYTES = 886680203
+ARCHIVE_SHA256 = "c7895ed3d12d867f2d5cb7c1be5237fd7ee5582cbf07ee45def68ec58dcb1ea8"
+SOURCE_RUN = 47897726534
+SOURCE_ARTIFACT = 16105612133
+SOURCE_COMMIT = "c762b455c21aee1cc13bf32f883a0ee16ef6c5e5"
 CHUNK_BYTES = 250 * 1024**2
 
 def require(value, code):
@@ -69,6 +69,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 def main():
+    require(ARCHIVE_BYTES > 0 and SOURCE_ARTIFACT > 0 and len(ARCHIVE_SHA256) == 64, "completed_artifact_pins_required")
     require(os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and
             os.environ.get("GITHUB_REPOSITORY") == "dmsbhvd1-max/codex-windows-repair" and
@@ -89,7 +90,7 @@ def main():
         data = response.read(65537)
         require(response.status == 200 and len(data) <= 65536, "metadata_read_failed")
     meta = json.loads(data)
-    require(meta["id"] == SOURCE_ARTIFACT and meta["name"] == "windows-capture-repair-47803813601-1" and
+    require(meta["id"] == SOURCE_ARTIFACT and meta["name"] == "windows-capture-repair-47897726534-1" and
             meta["size_in_bytes"] == ARCHIVE_BYTES and meta["digest"] == "sha256:" + ARCHIVE_SHA256 and
             meta["expired"] is False and meta["workflow_run"]["id"] == SOURCE_RUN and
             meta["workflow_run"]["head_sha"] == SOURCE_COMMIT, "source_artifact_identity_changed")
@@ -155,9 +156,45 @@ def main():
             build["input_commit"] == SOURCE_COMMIT and
             build["upstream_commit"] == "740e5af33c71225640e0c1c1555c514c2c93ab74" and
             build["patch_sha256"] == "3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf" and
-            build["helper_build_receipt_sha256"] == "826329d151180ffa8553cdd4842ad7aba85663892ace999e778c02c229cf44b6",
+            build["helper_build_receipt_sha256"] == "1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27",
             "full_build_provenance_refused")
-    for name in ("build-receipt.json", "helper-build-receipt.json", "codex-version.txt"):
+    sql_path = root / "unpacked" / "windows-sql-migrations.json"
+    compat_path = root / "unpacked" / "windows-sql-startup-compatibility.json"
+    require(sql_path.stat().st_size <= 65536 and compat_path.stat().st_size <= 65536, "sql_receipt_bound")
+    sql_bytes = sql_path.read_bytes()
+    sql = json.loads(sql_bytes)
+    compat_bytes = compat_path.read_bytes()
+    compat = json.loads(compat_bytes)
+    require(hashlib.sha256(sql_bytes).hexdigest() == build["sql_migration_manifest_sha256"] and
+            sql["status"] == "WINDOWS_SQL_MIGRATION_BYTES_NORMALIZED" and
+            sql["upstream_commit"] == build["upstream_commit"] and sql["file_count"] == 75 and
+            len(sql["files"]) == 75, "sql_manifest_binding")
+    cli = next(e for e in build["files"] if e["name"] == "codex.exe")
+    # Preserve this exact failed synthetic check as evidence. This data-only
+    # transfer neither executes the candidate nor qualifies installation.
+    require(compat["status"] == "NOT_PASSED" and
+            compat.get("failure_type") == "RuntimeError" and
+            compat.get("failure_code") == "synthetic_policy_response" and
+            compat["executable_sha256"] == cli["sha256"] and
+            compat["migration_manifest_sha256"] == build["sql_migration_manifest_sha256"] and
+            compat["synthetic_profile"] is True and compat["seeded_databases"] == 6 and
+            compat["seeded_migrations"] == 75 and compat["original_host_tested"] is False and
+            compat["credentials_supplied"] is False and compat["model_or_command_requests"] == 0,
+            "retained_sql_failure_identity")
+    helper_path = root / "unpacked" / "helper-build-receipt.json"
+    require(helper_path.stat().st_size <= 65536, "helper_receipt_bound")
+    helper_bytes = helper_path.read_bytes()
+    require(hashlib.sha256(helper_bytes).hexdigest() ==
+            "1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27",
+            "frozen_helper_receipt_changed")
+    helpers = json.loads(helper_bytes)
+    require(len(helpers["files"]) == 4 and all(
+        sum(entry == frozen for entry in build["files"]) == 1 for frozen in helpers["files"]),
+        "four_frozen_helper_entries_changed")
+
+    for name in ("build-receipt.json", "helper-build-receipt.json", "codex-version.txt",
+                 "windows-sql-migrations.json", "windows-sql-startup-compatibility.json",
+                 "inputs.json", "rustc.txt", "retained-helper-tests.json"):
         p = root / "unpacked" / name
         require(p.stat().st_size <= 65536, "metadata_copy_bound")
         shutil.copyfile(p, root / "metadata" / name)
@@ -179,7 +216,13 @@ def main():
                 "archive_bytes": ARCHIVE_BYTES, "archive_sha256": ARCHIVE_SHA256,
                 "build_receipt_sha256": hashlib.sha256(receipt_bytes).hexdigest(), "pieces": pieces,
                 "transfer_run": os.environ["GITHUB_RUN_ID"], "transfer_commit": os.environ["GITHUB_SHA"],
-                "candidate_executed": False, "compiled_or_retested": False}
+                "candidate_executed": False, "compiled_or_retested": False,
+                "sql_migration_manifest_sha256": build["sql_migration_manifest_sha256"],
+                "sql_compatibility_receipt_sha256": hashlib.sha256(compat_bytes).hexdigest(),
+                "sql_compatibility_status": compat["status"],
+                "sql_compatibility_failure_code": compat["failure_code"],
+                "sql_startup_qualified": False, "installation_qualified": False,
+                "retained_failure_preserved": True}
     (root / "metadata" / "split-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps({"status": manifest["status"], "archive_sha256": ARCHIVE_SHA256,
                       "build_receipt_sha256": manifest["build_receipt_sha256"], "pieces": len(pieces)}))
