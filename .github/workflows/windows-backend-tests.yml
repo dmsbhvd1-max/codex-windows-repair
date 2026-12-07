@@ -1,3 +1,4 @@
+# One unchanged qualification retrigger after zero-job startup failures 47900649899 and 47900987343.
 name: Qualify corrected helper binaries with retained finite fixture
 on:
   push:
