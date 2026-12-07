@@ -157,7 +157,14 @@ function GetOwnedProbeDisk {
     $found = @(Get-DiskImage -ImagePath $image | Get-Disk)
     RequireProbe ($found.Count -eq 1) 'ONE_OWNED_DISK'
     $d = $found[0]
-    RequireProbe ([int]$d.BusType -eq 15 -and $d.Size -eq 67108864 -and -not $d.IsBoot -and -not $d.IsSystem) 'OWNED_VHD_SHAPE'
+    # Storage's displayed BusType is adapted; inspect the underlying typed CIM values.
+    $busType = $d.CimInstanceProperties['BusType'].Value
+    $diskSize = $d.CimInstanceProperties['Size'].Value
+    $isBoot = $d.CimInstanceProperties['IsBoot'].Value
+    $isSystem = $d.CimInstanceProperties['IsSystem'].Value
+    RequireProbe ($busType -is [uint16] -and $diskSize -is [uint64] -and $isBoot -is [bool] -and $isSystem -is [bool]) 'TYPED_DISK_PROPERTIES_REQUIRED'
+    $script:lastObservation = [ordered]@{kind='owned_disk_shape';bus_type=$busType;disk_bytes=$diskSize;is_boot=$isBoot;is_system=$isSystem}
+    RequireProbe ($busType -eq 15 -and $diskSize -eq 67108864 -and -not $isBoot -and -not $isSystem) 'OWNED_VHD_SHAPE'
     if ($null -ne $diskIdentity) { RequireProbe ($d.UniqueId -eq $diskIdentity -and $d.Number -eq $diskNumber) 'OWNED_DISK_IDENTITY_CHANGED' }
     return $d
 }
