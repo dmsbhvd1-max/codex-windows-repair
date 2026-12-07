@@ -5,6 +5,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-StrictMode -Version Latest
 $failureCode = $null
 $lastObservation = $null
+$failureType = $null
+$failureLine = 0
+$failureCategory = $null
+$innerHresult = 0
 
 function RequireProbe([bool]$condition, [string]$code) {
     if (-not $condition) { $script:failureCode = $code; throw $code }
@@ -215,6 +219,7 @@ try {
     $phase = 'ATTACH_OWNED_VHD'
     $mountAttempted = $true
     Mount-DiskImage -ImagePath $image -StorageType VHD -Access ReadWrite -NoDriveLetter | Out-Null
+    $phase = 'VERIFY_ATTACHED_OWNED_VHD'
     $disk = GetOwnedProbeDisk
     RequireProbe ($disk.PartitionStyle -eq 'RAW') 'FRESH_RAW_DISK_REQUIRED'
     $diskIdentity = $disk.UniqueId
@@ -301,6 +306,10 @@ try {
     $success = $cases.Count -eq 4
 } catch {
     $errorCode = $_.Exception.HResult
+    $failureType = $_.Exception.GetType().FullName
+    $failureLine = [int]$_.InvocationInfo.ScriptLineNumber
+    $failureCategory = $_.CategoryInfo.Category.ToString()
+    if ($null -ne $_.Exception.InnerException) { $innerHresult = $_.Exception.InnerException.HResult }
     if ($null -eq $failureCode) { $failureCode = 'NATIVE_OR_RUNTIME_EXCEPTION' }
 } finally {
     $passwordText = $null
@@ -333,7 +342,7 @@ try {
         source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
-        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;last_observation=$lastObservation
+        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;last_observation=$lastObservation
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
         current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
         cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
