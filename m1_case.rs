@@ -1,4 +1,4 @@
-//! Inactive M1-only case V7. Include as a child module of retained_backend_tests.
+//! Inactive M1-only case V8. Include as a child module of retained_backend_tests.
 //! Preserve disposable directories if capture unwinds or Job settlement is unknown.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use crate::m1_capture_observation as obs;
 
 #[test]
-fn legacy_m1_simultaneous_capture_attribution_v7() {
+fn legacy_m1_simultaneous_capture_attribution_v8() {
     require_disposable_runner();
     require_staged_helpers();
     let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
@@ -95,8 +95,20 @@ fn legacy_m1_simultaneous_capture_attribution_v7() {
             println!("M1_JOB_LIST query_ok={} query_error={:?} returned_bytes={} assigned={} listed={} complete={} root_id_known={} root_pid_matches={} host_pid_matches={} other_pid_count={}",
                 m.query_ok, m.query_error, m.returned_bytes, m.assigned, m.listed, m.complete, m.root_id_known,
                 m.root_pid_matches, m.host_pid_matches, m.other_pid_count);
+            if let Some(other) = &m.other_observation {
+                println!("M1_MEMBER_STATUS observation={other:?}");
+            }
         }
     }
+    // Retain these existing finite measurements before settlement can refuse.
+    // Their presence does not promote this test or its cleanup to a pass.
+    let observed = capture.as_ref().ok();
+    println!("M1_CAPTURE_STATUS result_ok={} exit_code={:?} timed_out={:?} stdout_bytes={:?} stderr_bytes={:?} stdout_prefix={:?} stderr_prefix={:?}",
+        observed.is_some(), observed.map(|v| v.exit_code), observed.map(|v| v.timed_out),
+        observed.map(|v| v.stdout.len()), observed.map(|v| v.stderr.len()),
+        observed.map(|v| v.stdout.iter().enumerate().all(|(i,b)| *b == (i%256) as u8)),
+        observed.map(|v| v.stderr.iter().enumerate().all(|(i,b)| *b == 255-(i%256) as u8)));
+    println!("M1_HOST_MEMORY baseline={baseline:?} sampled_peak={peak} active_interval_sampled_peak={active_peak:?} after={after:?} active_samples={during} failures={failures}");
     assert!(settled && ready, "M1 settlement or producer marker missing");
     assert!(capture.is_ok(), "M1 capture failed; diagnostics withheld");
     let capture = capture.unwrap_or_else(|_| unreachable!());

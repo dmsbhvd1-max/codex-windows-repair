@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $evidence = Join-Path $env:RUNNER_TEMP 'm1-evidence'
 $raw = Join-Path $env:RUNNER_TEMP 'm1-private-output'
-$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v7'
+$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v8'
 function PutJson([string]$name, $value) {
     $p = Join-Path $evidence $name
     $b = [Text.UTF8Encoding]::new($false).GetBytes(($value | ConvertTo-Json -Depth 8))
@@ -100,7 +100,7 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
             $line = $original
             $prefix = "test $name ... "
             if ($line.StartsWith($prefix)) { $line = $line.Substring($prefix.Length) }
-            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ROOT_STATUS|JOB_COUNTS|JOB_LIST|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
+            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ROOT_STATUS|JOB_COUNTS|JOB_LIST|MEMBER_STATUS|CAPTURE_STATUS|HOST_MEMORY|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
                 $safe.Add($line)
             } elseif ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$') {
                 $passSummaries++
