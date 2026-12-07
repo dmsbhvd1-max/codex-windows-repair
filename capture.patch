@@ -1,0 +1,223 @@
+diff --git a/codex-rs/core/src/exec.rs b/codex-rs/core/src/exec.rs
+--- a/codex-rs/core/src/exec.rs
++++ b/codex-rs/core/src/exec.rs
+@@ -618,4 +618,4 @@
+     use crate::config::find_codex_home;
+-    use codex_windows_sandbox::run_windows_sandbox_capture_for_permission_profile_elevated;
+-    use codex_windows_sandbox::run_windows_sandbox_capture_with_filesystem_overrides;
++    use codex_windows_sandbox::run_windows_sandbox_capture_for_permission_profile_elevated_capped;
++    use codex_windows_sandbox::run_windows_sandbox_capture_with_filesystem_overrides_capped;
+ 
+@@ -691,5 +691,6 @@
+         .and_then(|overrides| overrides.write_roots_override.clone());
+-    let spawn_res = tokio::task::spawn_blocking(move || {
+-        if use_elevated {
+-            run_windows_sandbox_capture_for_permission_profile_elevated(
++    let retained_bytes_cap = capture_policy.retained_bytes_cap();
++    let spawn_res = tokio::task::spawn_blocking(move || {
++        if use_elevated {
++            run_windows_sandbox_capture_for_permission_profile_elevated_capped(
+                 codex_windows_sandbox::ElevatedSandboxProfileCaptureRequest {
+@@ -710,7 +711,8 @@
+                     deny_read_paths_override: &additional_deny_read_paths,
+-                    deny_write_paths_override: &additional_deny_write_paths,
+-                },
+-            )
+-        } else {
+-            run_windows_sandbox_capture_with_filesystem_overrides(
++                    deny_write_paths_override: &additional_deny_write_paths,
++                },
++                retained_bytes_cap,
++            )
++        } else {
++            run_windows_sandbox_capture_with_filesystem_overrides_capped(
+                 &permission_profile,
+@@ -723,7 +725,8 @@
+                 cancellation,
+-                &additional_deny_read_paths,
+-                &additional_deny_write_paths,
+-            )
+-        }
+-    })
++                &additional_deny_read_paths,
++                &additional_deny_write_paths,
++                retained_bytes_cap,
++            )
++        }
++    })
+     .await;
+diff --git a/codex-rs/windows-sandbox-rs/src/lib.rs b/codex-rs/windows-sandbox-rs/src/lib.rs
+--- a/codex-rs/windows-sandbox-rs/src/lib.rs
++++ b/codex-rs/windows-sandbox-rs/src/lib.rs
+@@ -16,3 +16,47 @@
+ use serde::Deserialize;
+-use serde::Serialize;
++use serde::Serialize;
++
++// Bound retained bytes without changing pipe/frame draining or full-buffer callers.
++#[cfg(any(target_os = "windows", test))]
++fn append_capture_bytes(dst: &mut Vec<u8>, chunk: &[u8], cap: Option<usize>) {
++    let take = cap.map_or(chunk.len(), |limit| {
++        limit.saturating_sub(dst.len()).min(chunk.len())
++    });
++    dst.extend_from_slice(&chunk[..take]);
++}
++
++#[cfg(test)]
++mod capture_bytes_tests {
++    use super::append_capture_bytes;
++
++    #[test]
++    fn capped_prefix_across_binary_chunks() {
++        let mut dst = Vec::new();
++        for chunk in [&[0, 255][..], &[1, 2, 3], &[4, 5]] {
++            append_capture_bytes(&mut dst, chunk, Some(4));
++        }
++        assert_eq!(dst, [0, 255, 1, 2]);
++    }
++
++    #[test]
++    fn zero_and_full_buffer() {
++        let mut dst = Vec::new();
++        append_capture_bytes(&mut dst, &[7, 8], Some(0));
++        assert!(dst.is_empty());
++        append_capture_bytes(&mut dst, &[7, 8], None);
++        append_capture_bytes(&mut dst, &[9], None);
++        assert_eq!(dst, [7, 8, 9]);
++    }
++
++    #[test]
++    fn independent_streams_and_saturation() {
++        let (mut out, mut err) = (Vec::new(), Vec::new());
++        for _ in 0..32 {
++            append_capture_bytes(&mut out, &[1, 2, 3], Some(5));
++            append_capture_bytes(&mut err, &[4, 5], Some(5));
++        }
++        assert_eq!(out, [1, 2, 3, 1, 2]);
++        assert_eq!(err, [4, 5, 4, 5, 4]);
++    }
++}
+ 
+@@ -277,3 +321,5 @@
+ #[cfg(target_os = "windows")]
+-pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile as run_windows_sandbox_capture_for_permission_profile_elevated;
++pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile as run_windows_sandbox_capture_for_permission_profile_elevated;
++#[cfg(target_os = "windows")]
++pub use elevated_impl::run_windows_sandbox_capture_for_permission_profile_capped as run_windows_sandbox_capture_for_permission_profile_elevated_capped;
+ #[cfg(target_os = "windows")]
+@@ -508,3 +554,5 @@
+ #[cfg(target_os = "windows")]
+-pub use windows_impl::run_windows_sandbox_capture_with_filesystem_overrides;
++pub use windows_impl::run_windows_sandbox_capture_with_filesystem_overrides;
++#[cfg(target_os = "windows")]
++pub use windows_impl::run_windows_sandbox_capture_with_filesystem_overrides_capped;
+ #[cfg(target_os = "windows")]
+@@ -701,14 +749,43 @@
+     #[allow(clippy::too_many_arguments)]
+-    pub fn run_windows_sandbox_capture_with_filesystem_overrides(
+-        permission_profile: &PermissionProfile,
+-        workspace_roots: &[AbsolutePathBuf],
+-        codex_home: &Path,
+-        command: Vec<String>,
+-        cwd: &Path,
+-        mut env_map: HashMap<String, String>,
+-        timeout_ms: Option<u64>,
+-        cancellation: Option<WindowsSandboxCancellationToken>,
+-        additional_deny_read_paths: &[AbsolutePathBuf],
+-        additional_deny_write_paths: &[AbsolutePathBuf],
+-    ) -> Result<CaptureResult> {
++    pub fn run_windows_sandbox_capture_with_filesystem_overrides(
++        permission_profile: &PermissionProfile,
++        workspace_roots: &[AbsolutePathBuf],
++        codex_home: &Path,
++        command: Vec<String>,
++        cwd: &Path,
++        env_map: HashMap<String, String>,
++        timeout_ms: Option<u64>,
++        cancellation: Option<WindowsSandboxCancellationToken>,
++        additional_deny_read_paths: &[AbsolutePathBuf],
++        additional_deny_write_paths: &[AbsolutePathBuf],
++    ) -> Result<CaptureResult> {
++        run_windows_sandbox_capture_with_filesystem_overrides_capped(
++            permission_profile,
++            workspace_roots,
++            codex_home,
++            command,
++            cwd,
++            env_map,
++            timeout_ms,
++            cancellation,
++            additional_deny_read_paths,
++            additional_deny_write_paths,
++            None,
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub fn run_windows_sandbox_capture_with_filesystem_overrides_capped(
++        permission_profile: &PermissionProfile,
++        workspace_roots: &[AbsolutePathBuf],
++        codex_home: &Path,
++        command: Vec<String>,
++        cwd: &Path,
++        mut env_map: HashMap<String, String>,
++        timeout_ms: Option<u64>,
++        cancellation: Option<WindowsSandboxCancellationToken>,
++        additional_deny_read_paths: &[AbsolutePathBuf],
++        additional_deny_write_paths: &[AbsolutePathBuf],
++        retained_bytes_cap: Option<usize>,
++    ) -> Result<CaptureResult> {
+         let additional_deny_read_paths = additional_deny_read_paths
+@@ -839,3 +916,7 @@
+                 }
+-                buf.extend_from_slice(&tmp[..read_bytes as usize]);
++                crate::append_capture_bytes(
++                    &mut buf,
++                    &tmp[..read_bytes as usize],
++                    retained_bytes_cap,
++                );
+             }
+@@ -860,3 +941,7 @@
+                 }
+-                buf.extend_from_slice(&tmp[..read_bytes as usize]);
++                crate::append_capture_bytes(
++                    &mut buf,
++                    &tmp[..read_bytes as usize],
++                    retained_bytes_cap,
++                );
+             }
+diff --git a/codex-rs/windows-sandbox-rs/src/elevated_impl.rs b/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
+--- a/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
++++ b/codex-rs/windows-sandbox-rs/src/elevated_impl.rs
+@@ -101,4 +101,11 @@
+         request: ElevatedSandboxProfileCaptureRequest<'_>,
+-    ) -> Result<CaptureResult> {
+-        let ElevatedSandboxProfileCaptureRequest {
++    ) -> Result<CaptureResult> {
++        run_windows_sandbox_capture_for_permission_profile_capped(request, None)
++    }
++
++    pub fn run_windows_sandbox_capture_for_permission_profile_capped(
++        request: ElevatedSandboxProfileCaptureRequest<'_>,
++        retained_bytes_cap: Option<usize>,
++    ) -> Result<CaptureResult> {
++        let ElevatedSandboxProfileCaptureRequest {
+             permission_profile,
+@@ -261,4 +268,8 @@
+                         Ok(bytes) => match payload.stream {
+-                            OutputStream::Stdout => stdout.extend_from_slice(&bytes),
+-                            OutputStream::Stderr => stderr.extend_from_slice(&bytes),
++                            OutputStream::Stdout => {
++                                crate::append_capture_bytes(&mut stdout, &bytes, retained_bytes_cap);
++                            }
++                            OutputStream::Stderr => {
++                                crate::append_capture_bytes(&mut stderr, &bytes, retained_bytes_cap);
++                            }
+                         },
+@@ -305,3 +316,5 @@
+ #[cfg(target_os = "windows")]
+-pub use windows_impl::run_windows_sandbox_capture_for_permission_profile;
++pub use windows_impl::run_windows_sandbox_capture_for_permission_profile;
++#[cfg(target_os = "windows")]
++pub use windows_impl::run_windows_sandbox_capture_for_permission_profile_capped;
+ 
