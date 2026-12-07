@@ -9,6 +9,7 @@ $failureType = $null
 $failureLine = 0
 $failureCategory = $null
 $innerHresult = 0
+$exceptionChain = @()
 
 function RequireProbe([bool]$condition, [string]$code) {
     if (-not $condition) { $script:failureCode = $code; throw $code }
@@ -267,7 +268,14 @@ try {
         NewOwnedProbeFile $first
         if ($case -eq 'ordinary_aggregate') {
             NewOwnedProbeFile $second
-            RequireProbe ([FiniteQuotaIo]::Write($first,0,1048576) -eq 0 -and [FiniteQuotaIo]::Write($second,0,1048576) -eq 0) 'WITHIN_LIMIT_WRITE_FAILED'
+            $lastObservation = [ordered]@{case=$case;step='first_mib';return_code=$null}
+            $firstCode = [FiniteQuotaIo]::Write($first,0,1048576)
+            $lastObservation.return_code = $firstCode
+            RequireProbe ($firstCode -eq 0) 'WITHIN_LIMIT_FIRST_WRITE_FAILED'
+            $lastObservation = [ordered]@{case=$case;step='second_mib';return_code=$null}
+            $secondCode = [FiniteQuotaIo]::Write($second,0,1048576)
+            $lastObservation.return_code = $secondCode
+            RequireProbe ($secondCode -eq 0) 'WITHIN_LIMIT_SECOND_WRITE_FAILED'
             $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
             $rejected = [FiniteQuotaIo]::Write($second,1048576,1)
             $logicalBytes = (Get-Item -LiteralPath $first).Length + (Get-Item -LiteralPath $second).Length
@@ -316,6 +324,15 @@ try {
     $failureType = $_.Exception.GetType().FullName
     $failureLine = [int]$_.InvocationInfo.ScriptLineNumber
     $failureCategory = $_.CategoryInfo.Category.ToString()
+    $currentException = $_.Exception
+    $chain = [Collections.Generic.List[object]]::new()
+    for ($depth=0; $depth -lt 4 -and $null -ne $currentException; $depth++) {
+        $nativeError = $null
+        if ($currentException -is [ComponentModel.Win32Exception]) { $nativeError=$currentException.NativeErrorCode }
+        $chain.Add([ordered]@{type=$currentException.GetType().FullName;hresult=$currentException.HResult;native_error=$nativeError})
+        $currentException = $currentException.InnerException
+    }
+    $exceptionChain = $chain.ToArray()
     if ($null -ne $_.Exception.InnerException) { $innerHresult = $_.Exception.InnerException.HResult }
     if ($null -eq $failureCode) { $failureCode = 'NATIVE_OR_RUNTIME_EXCEPTION' }
 } finally {
@@ -349,7 +366,7 @@ try {
         source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
-        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;last_observation=$lastObservation
+        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
         current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
         cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
