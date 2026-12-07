@@ -1,0 +1,100 @@
+name: Windows complete candidate startup and planned restart smoke
+on:
+  push:
+    branches: [recovery-20261207]
+    paths:
+      - qualify_app_server_startup.py
+      - .github/workflows/windows-startup-tests.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: windows-complete-candidate-startup
+  cancel-in-progress: false
+jobs:
+  startup:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Read exact public fixture inputs
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Wrong disposable runner identity' }
+          $inputs = Join-Path $env:RUNNER_TEMP 'startup-public-inputs'
+          git init $inputs
+          git -C $inputs config core.autocrlf false
+          git -C $inputs remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -C $inputs fetch --depth=1 origin $env:GITHUB_SHA
+          git -C $inputs checkout --detach FETCH_HEAD
+          if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Input commit mismatch' }
+          $script = Join-Path $inputs 'qualify_app_server_startup.py'
+          if ((Get-FileHash $script -Algorithm SHA256).Hash.ToLowerInvariant() -ne '559795b8acccdb504eadaa297b19fb7520b7f0fdcb5db6454cc29ee011f27012') { throw 'Fixture source mismatch' }
+          $verifier = Join-Path $inputs 'verify_symbols.py'
+          if ((Get-FileHash $verifier -Algorithm SHA256).Hash.ToLowerInvariant() -ne '253d4a86abba26ebb61c412c196133ff7aa809379f0bb3f7434782521797091c') { throw 'Verifier source mismatch' }
+          python -c "import sys; assert sys.version_info >= (3,11) and sys.platform == 'win32'"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Python unavailable' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'startup-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          "STARTUP_EVIDENCE=$evidence" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Copy-Item $script (Join-Path $evidence 'qualify_app_server_startup.py')
+          Copy-Item $verifier (Join-Path $evidence 'verify_symbols.py')
+          [ordered]@{status='INPUTS_VERIFIED';input_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageVersion;fixture_sha256='559795b8acccdb504eadaa297b19fb7520b7f0fdcb5db6454cc29ee011f27012';verifier_sha256='253d4a86abba26ebb61c412c196133ff7aa809379f0bb3f7434782521797091c';full_build_run='47803813601';original_host_tested=$false;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $evidence 'inputs.json') -Encoding utf8
+      - name: Download the completed exact candidate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows-capture-repair-47803813601-1
+          run-id: 47803813601
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/verified-full-repair
+      - name: Verify full provenance and all seven binary symbol pairs
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $build = Join-Path $env:RUNNER_TEMP 'verified-full-repair'
+          $receiptPath = Join-Path $build 'build-receipt.json'
+          if ((Get-Item $receiptPath).Length -gt 65536) { throw 'Receipt bound' }
+          if ((Get-FileHash $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'eb7da35b73b46ff5c0ee0424538b2a3cc2e8c64c97b616c638dfaa6ce329a020') { throw 'Full receipt mismatch' }
+          $receipt = Get-Content $receiptPath -Raw | ConvertFrom-Json
+          if ($receipt.status -ne 'BUILT_WITH_RETAINED_HELPER_TESTS' -or $receipt.input_commit -ne '62cfda7bf2feed623234143f961ce97f03eb06af' -or $receipt.upstream_commit -ne '740e5af33c71225640e0c1c1555c514c2c93ab74' -or $receipt.patch_sha256 -ne '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf' -or $receipt.helper_build_receipt_sha256 -ne '826329d151180ffa8553cdd4842ad7aba85663892ace999e778c02c229cf44b6') { throw 'Full build provenance mismatch' }
+          $inputs = Join-Path $env:RUNNER_TEMP 'startup-public-inputs'
+          python (Join-Path $inputs 'verify_symbols.py') $build | Tee-Object (Join-Path $env:STARTUP_EVIDENCE 'full-symbol-verification.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Full manifest or symbol verification failed' }
+          $helperPins = @{
+            'codex-windows-sandbox-setup.exe' = '5e6d803c579a2a694526eb2ba0a11f8618c2035dede6ca1a175affe5a287eb23'
+            'codex-command-runner.exe' = 'be4b7b6447e35eeaa3e555d18930bfb69fe2323e5ce8ec102bbd51dc530cdc77'
+          }
+          foreach ($name in $helperPins.Keys) {
+            if ((Get-FileHash (Join-Path $build "binaries/$name") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $helperPins[$name]) { throw 'Retained helper changed' }
+          }
+          Copy-Item $receiptPath (Join-Path $env:STARTUP_EVIDENCE 'retained-full-build-receipt.json')
+          Copy-Item (Join-Path $build 'helper-build-receipt.json') (Join-Path $env:STARTUP_EVIDENCE 'retained-helper-build-receipt.json')
+      - name: Check two finite credential-free stdio startups
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $script = Join-Path $env:RUNNER_TEMP 'startup-public-inputs/qualify_app_server_startup.py'
+          $exe = Join-Path $env:RUNNER_TEMP 'verified-full-repair/binaries/codex.exe'
+          $root = Join-Path $env:RUNNER_TEMP 'finite-startup-profile'
+          $receipt = Join-Path $env:STARTUP_EVIDENCE 'startup-result.json'
+          python $script $exe $root $receipt
+          if ($LASTEXITCODE -ne 0) { throw 'Startup qualification failed' }
+          $result = Get-Content $receipt -Raw | ConvertFrom-Json
+          if ($result.status -ne 'HOSTED_STDIO_STARTUP_RESTART_SMOKE_PASSED' -or $result.cycles.Count -ne 2) { throw 'Missing actual startup passes' }
+          foreach ($cycle in $result.cycles) {
+            if ($cycle.status -ne 'PASSED' -or -not $cycle.cleanup_verified -or $cycle.exit_code -ne 0 -or $cycle.config_reads_passed -ne 2) { throw 'Unqualified startup cycle' }
+          }
+      - name: Preserve only synthetic source and bounded receipts
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-startup-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/startup-evidence/
+          if-no-files-found: warn
+          retention-days: 7
