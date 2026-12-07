@@ -16,7 +16,7 @@ RequireProbe ($env:RUNNER_TEMP -match '^[A-Za-z]:\\[A-Za-z0-9_\\.-]+$') 'TEMP_PA
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 RequireProbe ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'HOSTED_ADMIN_REQUIRED'
-RequireProbe ($identity.User.Value -notmatch '-500$' -and $identity.User.Value -ne 'S-1-5-32-544') 'NON_BUILTIN_OWNER_REQUIRED'
+# The hosted controller may be RID500; test IO uses a new nonadmin identity.
 $probeRoot = Join-Path $env:RUNNER_TEMP "quota-fixture-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
 $evidence = Join-Path $env:RUNNER_TEMP 'quota-evidence'
 RequireProbe (-not (Test-Path -LiteralPath $probeRoot) -and -not (Test-Path -LiteralPath $evidence)) 'FRESH_NAMESPACE_ONLY'
@@ -26,6 +26,14 @@ $image = Join-Path $probeRoot 'owned-test.vhd'
 $createScript = Join-Path $probeRoot 'create-only.txt'
 $quota = $null
 $quotaUser = $null
+$quotaOwner = $null
+$quotaName = "q$($env:GITHUB_RUN_ID)$($env:GITHUB_RUN_ATTEMPT)"
+$accountCreated = $false
+$accountRemoved = $false
+$tokenClosed = $false
+$userIdentityVerified = $false
+$securePassword = $null
+$passwordText = $null
 $volumeRoot = $null
 $diskIdentity = $null
 $diskNumber = $null
@@ -44,7 +52,40 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using System.Security.Principal;
 public static class FiniteQuotaIo {
+    static SafeAccessTokenHandle userToken;
+    static string expectedSid;
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool LogonUserW(string user, string domain, string password, int kind, int provider, out SafeAccessTokenHandle token);
+    public static void ConfigureUser(string user, string password, string sid) {
+        if(userToken!=null || sid.EndsWith("-500") || sid=="S-1-5-32-544") throw new InvalidOperationException();
+        SafeAccessTokenHandle opened;
+        if(!LogonUserW(user,".",password,2,0,out opened)) {
+            int error=Marshal.GetLastWin32Error(); if(opened!=null) opened.Dispose();
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        userToken=opened; expectedSid=sid;
+        AsUser(()=>0);
+    }
+    static int AsUser(Func<int> action) {
+        if(userToken==null || userToken.IsInvalid || userToken.IsClosed) throw new InvalidOperationException();
+        return WindowsIdentity.RunImpersonated(userToken,()=> {
+            using(var current=WindowsIdentity.GetCurrent()) {
+                if(current.User.Value!=expectedSid || new WindowsPrincipal(current).IsInRole(WindowsBuiltInRole.Administrator)) throw new InvalidOperationException();
+                return action();
+            }
+        });
+    }
+    public static bool CloseUser() {
+        var token=userToken; userToken=null; expectedSid=null;
+        if(token==null) return true;
+        token.Dispose(); return token.IsClosed;
+    }
+    public static int Write(string path, long offset, int count) { return AsUser(()=>WriteOwned(path,offset,count)); }
+    public static int Length(string path, long length) { return AsUser(()=>LengthOwned(path,length)); }
+    public static int Attribute(string path, bool sparse) { return AsUser(()=>AttributeOwned(path,sparse)); }
+
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -66,7 +107,7 @@ public static class FiniteQuotaIo {
         if(h.IsInvalid) { int e=Marshal.GetLastWin32Error(); h.Dispose(); throw new System.ComponentModel.Win32Exception(e); }
         return h;
     }
-    public static int Write(string path, long offset, int count) {
+    static int WriteOwned(string path, long offset, int count) {
         if(offset<0 || offset>2097152 || count<1 || count>1048576) throw new ArgumentOutOfRangeException();
         using(var h=Open(path)) {
             long position; uint written;
@@ -77,7 +118,7 @@ public static class FiniteQuotaIo {
             return 0;
         }
     }
-    public static int Length(string path, long length) {
+    static int LengthOwned(string path, long length) {
         if(length<0 || length>2097153) throw new ArgumentOutOfRangeException();
         using(var h=Open(path)) {
             long position;
@@ -87,7 +128,7 @@ public static class FiniteQuotaIo {
             return 0;
         }
     }
-    public static int Attribute(string path, bool sparse) {
+    static int AttributeOwned(string path, bool sparse) {
         using(var h=Open(path)) {
             // winioctl.h CTL_CODE(FILE_DEVICE_FILE_SYSTEM,49/16,METHOD_BUFFERED,0/3).
             uint code=sparse ? 0x000900c4u : 0x0009c040u;
@@ -126,9 +167,9 @@ function NewOwnedProbeFile([string]$path) {
     RequireProbe ($path.StartsWith($volumeRoot, [StringComparison]::OrdinalIgnoreCase)) 'OUTPUT_ROOT'
     [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None).Dispose()
     $acl = Get-Acl -LiteralPath $path
-    $acl.SetOwner($identity.User)
+    $acl.SetOwner($quotaOwner.SID)
     Set-Acl -LiteralPath $path -AclObject $acl
-    RequireProbe ((Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $identity.User.Value) 'FILE_OWNER_MISMATCH'
+    RequireProbe ((Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $quotaOwner.SID.Value) 'FILE_OWNER_MISMATCH'
 }
 function ReleaseProbeCom([ref]$reference) {
     $value = $reference.Value
@@ -139,7 +180,7 @@ function ReleaseProbeCom([ref]$reference) {
     }
 }
 function GetProbeUsage {
-    $entry = $quota.FindUser($identity.Name)
+    $entry = $quota.FindUser("$env:COMPUTERNAME\$quotaName")
     try { $usage = [long]$entry.QuotaUsed } finally { ReleaseProbeCom ([ref]$entry) }
     RequireProbe $script:comReleased 'COM_RELEASE_FAILED'
     return $usage
@@ -152,7 +193,21 @@ function RequireProbeQuotaReady {
     }
 }
 try {
-    $phase = 'CREATE_FRESH_VHD_ONLY'
+    $phase = 'CREATE_FRESH_FINITE_NONADMIN_USER'
+    RequireProbe ($quotaName -match '^q[0-9]{2,19}$' -and $quotaName.Length -le 20) 'USER_NAME_BOUND'
+    RequireProbe (@(Get-LocalUser -ErrorAction Stop | Where-Object { $_.Name -eq $quotaName }).Count -eq 0) 'FRESH_USER_REQUIRED'
+    $passwordText = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + 'aA1!'
+    $securePassword = ConvertTo-SecureString -String $passwordText -AsPlainText -Force
+    $quotaOwner = New-LocalUser -Name $quotaName -Password $securePassword -AccountExpires (Get-Date).AddHours(1) -Description 'Disposable finite quota CI fixture'
+    $accountCreated = $true
+    RequireProbe ($quotaOwner.SID.Value -notmatch '-500$' -and $quotaOwner.SID.Value -ne 'S-1-5-32-544' -and $quotaOwner.SID.Value -ne $identity.User.Value) 'NON_BUILTIN_OWNER_REQUIRED'
+    Add-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')) -Member $quotaOwner
+    [FiniteQuotaIo]::ConfigureUser($quotaName,$passwordText,$quotaOwner.SID.Value)
+    $userIdentityVerified = $true
+    $passwordText = $null
+    $securePassword.Dispose()
+    $securePassword = $null
+    $phase = 'CREATE_FRESH_VHD_ONLY' 
     [IO.File]::WriteAllText($createScript,"create vdisk file=`"$image`" maximum=64 type=fixed`r`nexit`r`n")
     & "$env:SystemRoot\System32\diskpart.exe" /s $createScript | Out-Null
     RequireProbe ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) 'CREATE_VHD_FAILED'
@@ -174,12 +229,15 @@ try {
     $volumeRoot = "$($volume.DriveLetter):\"
     RequireProbe ($volumeRoot -match '^[A-Za-z]:\\$' -and $volumeRoot -ne ([IO.Path]::GetPathRoot($env:SystemRoot)) -and $volumeRoot -ne ([IO.Path]::GetPathRoot($env:RUNNER_TEMP))) 'PRIVATE_VOLUME_ONLY'
     RequireOwnedProbeVolume
-    $phase = 'QUOTA_ON_OWNED_VOLUME_ONLY'
+    $rootAcl = Get-Acl -LiteralPath $volumeRoot
+    $rootAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($quotaOwner.SID,[Security.AccessControl.FileSystemRights]::Modify,[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+    Set-Acl -LiteralPath $volumeRoot -AclObject $rootAcl
+    $phase = 'QUOTA_ON_OWNED_VOLUME_ONLY' 
     $quota = New-Object -ComObject Microsoft.DiskQuota.1
     $quota.Initialize($volumeRoot,$true)
     $quota.QuotaState = 1
     RequireProbeQuotaReady
-    $quotaUser = $quota.AddUser($identity.Name)
+    $quotaUser = $quota.AddUser("$env:COMPUTERNAME\$quotaName")
     $quotaUser.QuotaThreshold = $limit
     $quotaUser.QuotaLimit = $limit
     RequireProbe ($quotaUser.QuotaLimit -eq $limit) 'QUOTA_LIMIT_READBACK'
@@ -245,6 +303,9 @@ try {
     $errorCode = $_.Exception.HResult
     if ($null -eq $failureCode) { $failureCode = 'NATIVE_OR_RUNTIME_EXCEPTION' }
 } finally {
+    $passwordText = $null
+    if ($null -ne $securePassword) { $securePassword.Dispose(); $securePassword=$null }
+    try { $tokenClosed=[FiniteQuotaIo]::CloseUser() } catch { $tokenClosed=$false }
     ReleaseProbeCom ([ref]$quotaUser)
     ReleaseProbeCom ([ref]$quota)
     if ($mountAttempted) {
@@ -259,18 +320,26 @@ try {
             $removed = -not (Test-Path -LiteralPath $image)
         } catch { $removed = $false }
     }
+    if ($accountCreated -and $null -ne $quotaOwner) {
+        try {
+            $currentUser = Get-LocalUser -SID $quotaOwner.SID -ErrorAction Stop
+            RequireProbe ($currentUser.Name -eq $quotaName) 'CLEANUP_USER_IDENTITY'
+            Remove-LocalUser -SID $quotaOwner.SID -ErrorAction Stop
+            $accountRemoved = @(Get-LocalUser -ErrorAction Stop | Where-Object { $_.SID.Value -eq $quotaOwner.SID.Value }).Count -eq 0
+        } catch { $accountRemoved=$false }
+    }
     $result = [ordered]@{
-        status = $(if ($success -and $detached -and $removed -and $comReleased) {'HOSTED_PRIVATE_VOLUME_QUOTA_CASES_PASSED'} else {'FAILED_OR_CLEANUP_UNCERTAIN_NO_RETRY'})
+        status = $(if ($success -and $detached -and $removed -and $comReleased -and $accountRemoved -and $tokenClosed) {'HOSTED_PRIVATE_VOLUME_QUOTA_CASES_PASSED'} else {'FAILED_OR_CLEANUP_UNCERTAIN_NO_RETRY'})
         source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
         case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;last_observation=$lastObservation
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
-        current_owner_system_volume_quota_changed=$false;user_account_created=$false;original_host_tested=$false
+        current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
         cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
         frozen_fixture_admitted=$false;installation_qualified=$false;deployment=$false
     }
     $result | ConvertTo-Json -Depth 7 | Set-Content (Join-Path $evidence 'quota-result.json') -Encoding utf8
 }
-if (-not ($success -and $detached -and $removed -and $comReleased)) { throw "QUOTA_PROBE_FAILED_PHASE_$phase" }
+if (-not ($success -and $detached -and $removed -and $comReleased -and $accountRemoved -and $tokenClosed)) { throw "QUOTA_PROBE_FAILED_PHASE_$phase" }
 Write-Output 'Four finite private-volume quota cases passed; original-host composition remains unqualified.'
