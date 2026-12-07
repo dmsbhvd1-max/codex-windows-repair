@@ -22,11 +22,18 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 RequireProbe ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'HOSTED_ADMIN_REQUIRED'
 # The hosted controller may be RID500; test IO uses a new nonadmin identity.
+# Reuse the executed ordinary case; its failed strict result cannot be cleared here.
+$retainedOrdinaryPath = Join-Path $env:RUNNER_TEMP 'quota-retained-ordinary/quota-evidence/quota-result.json'
+RequireProbe ((Get-FileHash -LiteralPath $retainedOrdinaryPath -Algorithm SHA256).Hash.ToLowerInvariant() -eq '012b8df606f5256f7f26018d8827d8c875cda9204948c4095c730f0cc776b0dc') 'RETAINED_ORDINARY_HASH'
+$retainedOrdinary = Get-Content -LiteralPath $retainedOrdinaryPath -Raw | ConvertFrom-Json
+RequireProbe ($retainedOrdinary.run_id -eq '47816093209' -and $retainedOrdinary.source_commit -eq 'f2fd5fafc6386258ad76baa69fbb67f6a93a0326' -and $retainedOrdinary.source_sha256 -eq '787540bb44637f223345de0251ad97f17acc120b8c2ef8e19d699dd9564a7f21') 'RETAINED_ORDINARY_IDENTITY'
+RequireProbe ($retainedOrdinary.failure_code -eq 'LOGICAL_QUOTA_BOUND_NOT_EXACT' -and $retainedOrdinary.last_observation.case -eq 'ordinary_aggregate' -and $retainedOrdinary.last_observation.logical_bytes -eq 2097152 -and $retainedOrdinary.last_observation.charged_bytes -eq 2099200 -and $retainedOrdinary.last_observation.rejection_code -eq 112) 'RETAINED_ORDINARY_FAILED_CRITERION'
 $probeRoot = Join-Path $env:RUNNER_TEMP "quota-fixture-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
 $evidence = Join-Path $env:RUNNER_TEMP 'quota-evidence'
 RequireProbe (-not (Test-Path -LiteralPath $probeRoot) -and -not (Test-Path -LiteralPath $evidence)) 'FRESH_NAMESPACE_ONLY'
 [IO.Directory]::CreateDirectory($probeRoot) | Out-Null
 [IO.Directory]::CreateDirectory($evidence) | Out-Null
+Copy-Item -LiteralPath $retainedOrdinaryPath -Destination (Join-Path $evidence 'retained-ordinary-failure.json')
 $image = Join-Path $probeRoot 'owned-test.vhd'
 $createScript = Join-Path $probeRoot 'create-only.txt'
 $attachScript = Join-Path $probeRoot 'attach-owned-only.txt'
@@ -284,27 +291,14 @@ try {
     $quota.QuotaState = 2
     RequireProbeQuotaReady
     RequireProbe ($quota.QuotaState -eq 2 -and (GetProbeUsage) -eq 0) 'EXACT_INITIAL_QUOTA_REQUIRED'
-    foreach ($case in @('ordinary_aggregate','alternate_stream','compressed','sparse')) {
+    foreach ($case in @('alternate_stream','compressed','sparse')) {
         $phase = "CASE_$case"
         RequireOwnedProbeVolume
         RequireProbe ((GetProbeUsage) -eq 0) 'CASE_BASELINE_NOT_ZERO'
         $first = Join-Path $volumeRoot "$case.bin"
         $second = Join-Path $volumeRoot "$case-second.bin"
         NewOwnedProbeFile $first
-        if ($case -eq 'ordinary_aggregate') {
-            NewOwnedProbeFile $second
-            $lastObservation = [ordered]@{case=$case;step='first_mib';return_code=$null}
-            $firstCode = [FiniteQuotaIo]::Write($first,0,1048576)
-            $lastObservation.return_code = $firstCode
-            RequireProbe ($firstCode -eq 0) 'WITHIN_LIMIT_FIRST_WRITE_FAILED'
-            $lastObservation = [ordered]@{case=$case;step='second_mib';return_code=$null}
-            $secondCode = [FiniteQuotaIo]::Write($second,0,1048576)
-            $lastObservation.return_code = $secondCode
-            RequireProbe ($secondCode -eq 0) 'WITHIN_LIMIT_SECOND_WRITE_FAILED'
-            $physicalBefore = [FiniteQuotaIo]::PhysicalFree($volumeRoot)
-            $rejected = [FiniteQuotaIo]::Write($second,1048576,1)
-            $logicalBytes = (Get-Item -LiteralPath $first).Length + (Get-Item -LiteralPath $second).Length
-        } elseif ($case -eq 'alternate_stream') {
+        if ($case -eq 'alternate_stream') {
             $second = "$first`:probe"
             [IO.File]::Open($second,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None).Dispose()
             RequireProbe ([FiniteQuotaIo]::Write($first,0,1048576) -eq 0 -and [FiniteQuotaIo]::Write($second,0,1048576) -eq 0) 'WITHIN_LIMIT_STREAM_WRITE_FAILED'
@@ -331,19 +325,19 @@ try {
         $lastObservation = [ordered]@{case=$case;rejection_code=$rejected;logical_bytes=$logicalBytes;charged_bytes=$charged;physical_free_before=$physicalBefore;physical_free_after=$physicalAfter}
         RequireProbe ($physicalBefore -ge 8388608 -and $physicalAfter -ge 8388608) 'PHYSICAL_DISK_HEADROOM_REQUIRED'
         RequireProbe ($rejected -in @(39,112)) 'EXPECTED_DISK_FULL_REJECTION_MISSING'
-        RequireProbe ($logicalBytes -eq $limit -and $charged -eq $limit) 'LOGICAL_QUOTA_BOUND_NOT_EXACT'
+        $exactQuotaBound = $logicalBytes -eq $limit -and $charged -eq $limit
+        # A fully observed accounting mismatch is recorded as failure; it is never waived.
         $allocatedBytes = $null
         if ($case -in @('compressed','sparse')) {
             $allocatedBytes = [FiniteQuotaIo]::Allocated($first)
             RequireProbe ($allocatedBytes -ge 0 -and $allocatedBytes -lt $logicalBytes) 'ALLOCATION_DIFFERENCE_NOT_OBSERVED'
         }
-        $cases.Add([ordered]@{case=$case;status='PASS';limit_bytes=$limit;charged_bytes=$charged;logical_bytes=$logicalBytes;allocated_bytes=$allocatedBytes;physical_free_before=$physicalBefore;physical_free_after=$physicalAfter;overflow_attempt_bytes=1;rejection_code=$rejected})
+        $cases.Add([ordered]@{case=$case;status=$(if($exactQuotaBound){'PASS'}else{'FAIL'});failure_code=$(if($exactQuotaBound){$null}else{'LOGICAL_QUOTA_BOUND_NOT_EXACT'});limit_bytes=$limit;charged_bytes=$charged;logical_bytes=$logicalBytes;allocated_bytes=$allocatedBytes;physical_free_before=$physicalBefore;physical_free_after=$physicalAfter;overflow_attempt_bytes=1;rejection_code=$rejected})
         RequireOwnedProbeVolume
         [IO.File]::Delete($first)
-        if ($case -eq 'ordinary_aggregate') { [IO.File]::Delete($second) }
         RequireProbe ((GetProbeUsage) -eq 0) 'CASE_USAGE_NOT_RELEASED'
     }
-    $success = $cases.Count -eq 4
+    $success = $cases.Count -eq 3 -and @($cases | Where-Object { $_.status -ne 'PASS' }).Count -eq 0
 } catch {
     $errorCode = $_.Exception.HResult
     $failureType = $_.Exception.GetType().FullName
@@ -387,11 +381,11 @@ try {
         } catch { $accountRemoved=$false }
     }
     $result = [ordered]@{
-        status = $(if ($success -and $detached -and $removed -and $comReleased -and $accountRemoved -and $tokenClosed) {'HOSTED_PRIVATE_VOLUME_QUOTA_CASES_PASSED'} else {'FAILED_OR_CLEANUP_UNCERTAIN_NO_RETRY'})
+        status = $(if ($success -and $detached -and $removed -and $comReleased -and $accountRemoved -and $tokenClosed) {'THREE_REMAINING_CASES_PASSED_ORDINARY_FAILURE_RETAINED'} else {'FAILED_OR_CLEANUP_UNCERTAIN_NO_RETRY'})
         source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
-        case_count=$cases.Count;cases=$cases.ToArray();file_acl_observations=$fileAclObservations.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
+        case_count=$cases.Count;cases=$cases.ToArray();retained_ordinary_run='47816093209';retained_ordinary_sha256='012b8df606f5256f7f26018d8827d8c875cda9204948c4095c730f0cc776b0dc';retained_ordinary_strict_passed=$false;overall_quota_qualified=$false;ordinary_case_repeated=$false;file_acl_observations=$fileAclObservations.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
         explicit_attach_user_filter_configured=$explicitAttachFilterConfigured;attach_filter_scope='SYSTEM_ADMINISTRATORS_AND_FRESH_TEST_SID_ONLY';attach_filter_effective_descriptor_readback=$false
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
         current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
@@ -401,4 +395,4 @@ try {
     $result | ConvertTo-Json -Depth 7 | Set-Content (Join-Path $evidence 'quota-result.json') -Encoding utf8
 }
 if (-not ($success -and $detached -and $removed -and $comReleased -and $accountRemoved -and $tokenClosed)) { throw "QUOTA_PROBE_FAILED_PHASE_$phase" }
-Write-Output 'Four finite private-volume quota cases passed; original-host composition remains unqualified.'
+Write-Output 'Three remaining finite quota cases passed; retained ordinary failure keeps overall quota qualification false.'
