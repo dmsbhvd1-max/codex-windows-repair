@@ -45,13 +45,6 @@ fn require_disposable_runner() {
     );
 }
 
-fn pwsh_path() -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("ProgramFiles").expect("ProgramFiles"))
-        .join("PowerShell/7/pwsh.exe");
-    assert!(path.is_file(), "required PowerShell 7 must exist; do not skip");
-    path
-}
-
 fn require_staged_helpers() {
     let executable = std::env::current_exe().expect("test executable");
     let resources = executable.parent().expect("test directory").join("codex-resources");
@@ -60,28 +53,19 @@ fn require_staged_helpers() {
     }
 }
 
-fn child_command(pwsh: &Path, ready: &Path, linger: bool) -> Vec<String> {
-    let ready = ready.to_string_lossy().replace('\'', "''");
-    let pause = if linger { "[Threading.Thread]::Sleep(15000);" } else { "" };
-    let script = format!(
-        "$ErrorActionPreference='Stop'; \
-         [byte[]]$outBytes=0..255; [byte[]]$errBytes=255..0; \
-         $outStream=[Console]::OpenStandardOutput(); \
-         $errStream=[Console]::OpenStandardError(); \
-         for($i=0;$i -lt 1024;$i++){{ \
-           $outStream.Write($outBytes,0,256); $errStream.Write($errBytes,0,256); \
-         }}; \
-         $outStream.Flush(); $errStream.Flush(); \
-         [IO.File]::WriteAllText('{ready}','ready'); {pause} exit 23"
-    );
-    vec![
-        pwsh.to_string_lossy().into_owned(),
-        "-NoLogo".into(),
-        "-NoProfile".into(),
-        "-NonInteractive".into(),
-        "-Command".into(),
-        script,
-    ]
+fn stage_native_fixture(workspace: &Path) -> PathBuf {
+    let exe = std::env::current_exe().expect("test executable");
+    let source = exe.parent().unwrap().join("codex-resources/finite-capture-child.exe");
+    assert!(source.is_file(), "pinned native fixture must exist");
+    let target = workspace.join("finite-capture-child.exe");
+    std::fs::copy(source, &target).expect("stage native finite fixture");
+    target
+}
+
+fn child_command(child: &Path, workspace: &Path, linger: bool) -> Vec<String> {
+    vec![child.to_string_lossy().into_owned(), "capture".into(),
+        workspace.to_string_lossy().into_owned(),
+        if linger { "linger".into() } else { "exit".into() }]
 }
 
 fn invoke(
@@ -89,16 +73,18 @@ fn invoke(
     case: Case,
     fixture_home: &Path,
     workspace: &Path,
-    pwsh: &Path,
+    child: &Path,
 ) -> CaptureResult {
     let root = AbsolutePathBuf::from_absolute_path(workspace).expect("absolute workspace");
     let roots = vec![root];
     let profile = PermissionProfile::workspace_write()
         .materialize_project_roots_with_workspace_roots(&roots);
-    let ready = workspace.join(format!("ready-{case:?}"));
+    let case_root = workspace.join(format!("case-{case:?}"));
+    std::fs::create_dir(&case_root).expect("fresh case root");
+    let ready = case_root.join("output-ready");
     assert!(!ready.exists(), "fresh case marker");
     let linger = matches!(case, Case::Timeout | Case::Cancellation);
-    let command = child_command(pwsh, &ready, linger);
+    let command = child_command(child, &case_root, linger);
     let cancellation = matches!(case, Case::Cancellation).then(|| {
         let marker = ready.clone();
         WindowsSandboxCancellationToken::new(move || marker.is_file())
@@ -178,15 +164,15 @@ fn invoke(
 
 fn run_backend(backend: Backend) {
     require_disposable_runner();
-    let pwsh = pwsh_path();
     require_staged_helpers();
     // The lock remains held through temporary directory cleanup.
     let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
     let fixture_home = tempfile::tempdir().expect("fresh fixture home");
     let workspace = tempfile::tempdir().expect("fresh fixture workspace");
     let workspace_path = dunce::canonicalize(workspace.path()).expect("workspace identity");
+    let child = stage_native_fixture(&workspace_path);
     for case in [Case::Prefix, Case::Zero, Case::Uncapped, Case::Compatibility, Case::Timeout, Case::Cancellation] {
-        invoke(backend, case, fixture_home.path(), &workspace_path, &pwsh);
+        invoke(backend, case, fixture_home.path(), &workspace_path, &child);
     }
     workspace.close().expect("workspace cleanup");
     fixture_home.close().expect("fixture home cleanup");
@@ -200,4 +186,63 @@ fn legacy_finite_capture_matrix() {
 #[test]
 fn elevated_finite_capture_matrix() {
     run_backend(Backend::Elevated);
+}
+
+#[test]
+fn legacy_native_descendant_survives_normal_exit() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    require_disposable_runner();
+    require_staged_helpers();
+    let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
+    let fixture_home = tempfile::tempdir().expect("fresh fixture home");
+    let workspace = tempfile::tempdir().expect("fresh fixture workspace");
+    let root = dunce::canonicalize(workspace.path()).expect("workspace identity");
+    let child = stage_native_fixture(&root);
+    let roots = vec![AbsolutePathBuf::from_absolute_path(&root).unwrap()];
+    let profile = PermissionProfile::workspace_write()
+        .materialize_project_roots_with_workspace_roots(&roots);
+    let started = Instant::now();
+    let capture = crate::run_windows_sandbox_capture_with_filesystem_overrides_capped(
+        &profile, &roots, fixture_home.path(),
+        vec![child.to_string_lossy().into_owned(), "normal-parent".into(), root.to_string_lossy().into_owned(), "bounded".into()],
+        &root, HashMap::new(), Some(10_000), None, &[], &[], Some(CAP),
+    );
+    let elapsed = started.elapsed();
+    // Nothing below can panic before the unconditional release and bounded wait.
+    let pid = std::fs::read_to_string(root.join("descendant-ready"))
+        .ok().and_then(|text| text.parse::<u32>().ok());
+    let handle = pid.and_then(|pid| {
+        let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        if raw.is_null() { None } else { Some(unsafe { OwnedHandle::from_raw_handle(raw as _) }) }
+    });
+    let released = std::fs::write(root.join("descendant-release"), b"release").is_ok();
+    let wait = handle.as_ref().map(|h| unsafe { WaitForSingleObject(h.as_raw_handle() as _, 25_000) });
+    let survived = root.join("descendant-survived").is_file();
+    let child_exit_observed = wait == Some(WAIT_OBJECT_0);
+    drop(handle);
+    // Do not delete directories under an unobserved child. The disposable CI
+    // machine owns their eventual destruction; no original-host files exist here.
+    let cleaned = if child_exit_observed {
+        let workspace_cleaned = workspace.close().is_ok();
+        let home_cleaned = fixture_home.close().is_ok();
+        workspace_cleaned && home_cleaned
+    } else {
+        let _ = workspace.keep();
+        let _ = fixture_home.keep();
+        false
+    };
+    assert!(released, "descendant release failed; fixture retained");
+    assert!(child_exit_observed, "descendant exit not observed; fixture retained (timeout={WAIT_TIMEOUT})");
+    assert!(cleaned, "native fixture cleanup incomplete");
+    assert!(capture.is_ok(), "native normal capture failed; diagnostics withheld");
+    let result = capture.unwrap_or_else(|_| unreachable!());
+    assert!(survived, "descendant must survive normal root exit");
+    assert_eq!(result.exit_code, 0);
+    assert!(!result.timed_out);
+    assert_eq!(result.stdout, b"NATIVE-NORMAL-PARENT\n");
+    assert!(result.stderr.is_empty());
+    assert!(elapsed < Duration::from_secs(10), "capture must return before descendant release");
+    println!("NATIVE_NORMAL_EXIT_PASS direct_native_console_check=true bounded_descendant=true");
 }
