@@ -1,270 +1,132 @@
-name: Windows retained capture matrix and native lifecycle qualification
+name: Qualify corrected helper binaries with retained finite fixture
 on:
   push:
     branches: [recovery-20261207]
-    paths:
-      - retained_backend_tests.rs
-      - finite_capture_child.rs
-      - .github/workflows/windows-backend-tests.yml
+    paths: [.github/workflows/windows-backend-tests.yml]
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: windows-capture-backend-qualification
+  group: corrected-windows-helper-requalification
   cancel-in-progress: false
 jobs:
-  backends:
+  qualify-new-helpers:
     if: github.event.repository.visibility == 'public'
     runs-on: windows-2025
-    timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: '2'
-      CARGO_INCREMENTAL: '0'
-      RUSTUP_TOOLCHAIN: 1.95.0-x86_64-pc-windows-msvc
-      LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
-      STABLE_GIT_COMMIT: 740e5af33c71225640e0c1c1555c514c2c93ab74
+    timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
     steps:
-      - name: Verify the exact upstream baseline and derivative inputs
+      - name: Verify disposable runner identity
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid build identity' }
-          $inputs = Join-Path $env:RUNNER_TEMP 'repair-public-inputs'
-          git init $inputs
-          git -C $inputs config core.autocrlf false
-          git -C $inputs remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
-          git -C $inputs fetch --depth=1 origin $env:GITHUB_SHA
-          git -C $inputs checkout --detach FETCH_HEAD
-          if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Input commit mismatch' }
-          $patch = Join-Path $inputs 'capture.patch'
-          $patchHash = (Get-FileHash $patch -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($patchHash -ne '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf') { throw 'Patch mismatch' }
-          git init .
-          git config core.autocrlf false
-          git remote add origin https://github.com/openai/codex.git
-          git fetch --depth=1 origin 740e5af33c71225640e0c1c1555c514c2c93ab74
-          git checkout --detach FETCH_HEAD
-          if ((git rev-parse HEAD) -ne '740e5af33c71225640e0c1c1555c514c2c93ab74') { throw 'Upstream commit mismatch' }
-          if ((git hash-object codex-rs/rust-toolchain.toml) -ne '910c65114ec128a8317ee8257428451f3cd28230') { throw 'Toolchain file mismatch' }
-          if ((git hash-object codex-rs/Cargo.lock) -ne '95b790c8ad8c10e367222159e8b13517c5ce31bf') { throw 'Lockfile mismatch' }
-          git apply --check $patch
-          git diff --check
-          $expected = @()
-          $actual = @(git diff --name-only)
-          if ($actual.Count -ne 0) { throw 'Unexpected modified baseline paths' }
-          $originalLockHash = (Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()
-          $lockPatch = Join-Path $inputs 'release-lock.patch'
-          if ((Get-FileHash $lockPatch -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd12d30883acab0b1cd4b8c842bfb042b2892b04cc06335497f1beefaed39eef2') { throw 'Lock patch mismatch' }
-          git apply --check $lockPatch
-          git apply $lockPatch
-          if ((Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb') { throw 'Derived lock mismatch' }
-          git diff --check
-          $expected += 'codex-rs/Cargo.lock'
-          if (@(Compare-Object $expected @(git diff --name-only)).Count -ne 0) { throw 'Unexpected derived source paths' }
-          $testSource = Join-Path $inputs 'retained_backend_tests.rs'
-          if ((Get-FileHash $testSource -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b98777e09439b1b89c735c20ef4014caa6239cb38c583ddc99cc0187b317be6d') { throw 'Backend test source mismatch' }
-          $nativeSource = Join-Path $inputs 'finite_capture_child.rs'
-          if ((Get-FileHash $nativeSource -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c7560ad1b1d7f7b2615e5b330d0030aed41f52c4af6f32462a78aabeeac6041f') { throw 'Native fixture source mismatch' }
-
-          $evidence = Join-Path $env:RUNNER_TEMP 'backend-evidence'
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:ImageVersion -ne '20261129.326.1') { throw 'Disposable runner identity mismatch' }
+          if ($env:CODEX_WINDOWS_REGISTERED_CORE -or $env:CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY) { throw 'Registered application path is outside this fixture' }
+          $evidence = Join-Path $env:RUNNER_TEMP 'new-helper-evidence'
+          if (Test-Path -LiteralPath $evidence) { throw 'Fresh evidence path required' }
           New-Item -ItemType Directory -Path $evidence | Out-Null
           "REPAIR_EVIDENCE=$evidence" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          Copy-Item $patch (Join-Path $evidence 'capture.patch')
-          Copy-Item $testSource (Join-Path $evidence 'retained_backend_tests.rs')
-          Copy-Item $nativeSource (Join-Path $evidence 'finite_capture_child.rs')
-          Copy-Item $lockPatch (Join-Path $evidence 'release-lock.patch')
-          Copy-Item codex-rs/Cargo.lock (Join-Path $evidence 'Cargo.lock')
-          [ordered]@{status='INPUTS_VERIFIED';capture_patch_applied_at_input_stage=$false;input_commit=$env:GITHUB_SHA;upstream_commit=$env:STABLE_GIT_COMMIT;patch_sha256=$patchHash;original_lock_sha256=$originalLockHash;lock_sha256=(Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant();lock_change='161 local package versions only; external dependencies unchanged';target='x86_64-pc-windows-msvc';run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageVersion;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $evidence 'inputs.json') -Encoding utf8
-          git diff --stat
-      - name: Install and verify pinned Rust compiler
-        working-directory: codex-rs
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal --component clippy --component rustfmt --component rust-src
-          $version = @(rustc +1.95.0-x86_64-pc-windows-msvc -vV)
-          if ($version -notcontains 'release: 1.95.0' -or $version -notcontains 'host: x86_64-pc-windows-msvc' -or $version -notcontains 'commit-hash: 59807616e1fa2540724bfbac14d7976d7e4a3860') { throw 'Compiler identity mismatch' }
-          $version | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'rustc.txt')
-          cargo +1.95.0-x86_64-pc-windows-msvc -V | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'cargo.txt')
-          Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free
-      - name: Configure upstream MSVC environment
-        uses: ./.github/actions/setup-msvc-env
-        with:
-          target: x86_64-pc-windows-msvc
-      - name: Reuse the verified early helpers
+      - name: Download exact newly built helpers
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: windows-capture-helpers-47803813601-1
-          run-id: 47803813601
+          name: windows-capture-helpers-47897726534-1
+          run-id: 47897726534
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/verified-repair-build
-      - name: Verify retained build and helper identities
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $build = Join-Path $env:RUNNER_TEMP 'verified-repair-build'
-          $receiptPath = Join-Path $build 'helper-build-receipt.json'
-          if ((Get-FileHash $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant() -ne '826329d151180ffa8553cdd4842ad7aba85663892ace999e778c02c229cf44b6') { throw 'Build receipt mismatch' }
-          $receipt = Get-Content $receiptPath -Raw | ConvertFrom-Json
-          if ($receipt.status -ne 'BUILT_HELPERS_WITH_RETAINED_TESTS' -or $receipt.input_commit -ne '62cfda7bf2feed623234143f961ce97f03eb06af' -or $receipt.run_id -ne '47803813601' -or $receipt.lock_sha256 -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb' -or $receipt.patch_sha256 -ne '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf' -or $receipt.upstream_commit -ne $env:STABLE_GIT_COMMIT) { throw 'Unqualified build provenance' }
-          $helperPins = @{
-            'codex-windows-sandbox-setup.exe' = '5e6d803c579a2a694526eb2ba0a11f8618c2035dede6ca1a175affe5a287eb23'
-            'codex-command-runner.exe' = 'be4b7b6447e35eeaa3e555d18930bfb69fe2323e5ce8ec102bbd51dc530cdc77'
-          }
-          foreach ($name in $helperPins.Keys) {
-            $path = Join-Path $build "binaries/$name"
-            if ((Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $helperPins[$name]) { throw 'Helper identity mismatch' }
-          }
-          Copy-Item $receiptPath (Join-Path $env:REPAIR_EVIDENCE 'retained-helper-build-receipt.json')
-          $pwshPath = Join-Path $env:ProgramFiles 'PowerShell/7/pwsh.exe'
-          if (-not (Test-Path -LiteralPath $pwshPath -PathType Leaf)) { throw 'PowerShell 7 missing; do not silently skip' }
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner required' }
-      - name: Download retained unchanged upstream failure
+          path: ${{ runner.temp }}/new-helper-build
+      - name: Download previously qualified compiled test and child
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: windows-backend-evidence-47812295868-1
-          run-id: 47812295868
+          name: windows-backend-evidence-47819581079-1
+          run-id: 47819581079
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/retained-unpatched-backend
-      - name: Download retained patched lifecycle evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: windows-backend-evidence-47807605027-1
-          run-id: 47807605027
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/retained-patched-backend
-      - name: Verify retained failures and cancellation without repeating them
+          path: ${{ runner.temp }}/retained-backend-fixture
+      - name: Verify provenance and stage only the new helper pair
         run: |
           $ErrorActionPreference = 'Stop'
-          $baseline = Join-Path $env:RUNNER_TEMP 'retained-unpatched-backend'
-          $patched = Join-Path $env:RUNNER_TEMP 'retained-patched-backend'
-          $pins = @(
-            @($baseline,'inputs.json','adcc8a62dfa5fde11f0329910ba50c76770933643e70f6b46b2ed979a9def187'),
-            @($baseline,'baseline-normal-exit.json','6a0f5a5a310ef34509582b0203c0eecfcb188257832ec2c636145f804e5e2113'),
-            @($baseline,'baseline-normal-exit.log','31dc25c980390d2297194a3ae2fd1e28a0f8e545d579d2e93a43c69d160fa027'),
-            @($baseline,'baseline-test-executable.json','747fdda75219d5d1c44ebff90655cfbd2ebff798b36c03896076713dd7cdda7b'),
-            @($patched,'inputs.json','ac41bc81362bff94a9e57fae0c5e70aa1adeef9dfee20a0e4891e7f0bf2c13a4'),
-            @($patched,'legacy-lifecycle.log','5f45715b0c23c6a022b3a94bc5c68ccff597cba446857f8c82638dc91a6d5b3a'),
-            @($patched,'test-executable.json','009d5d6b340f01c39fe3d305da480bad2800f00faf9e9a12d231062ef18ab265')
-          )
-          foreach ($pin in $pins) {
-            if ((Get-FileHash -LiteralPath (Join-Path $pin[0] $pin[1]) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin[2]) { throw 'Retained lifecycle evidence hash mismatch' }
+          $new = Join-Path $env:RUNNER_TEMP 'new-helper-build'
+          $old = Join-Path $env:RUNNER_TEMP 'retained-backend-fixture'
+          function RequireHash([string]$path,[string]$expected,[long]$maximum) {
+            $f = Get-Item -LiteralPath $path
+            if ($f.PSIsContainer -or $f.Length -gt $maximum -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Pinned artifact member mismatch' }
           }
-          $compilerHash = 'abdc1bc489c2aeee378732c66ad4b8944a35a36ec49db3aaba933c5143547a6e'
-          foreach ($root in @($baseline,$patched,$env:REPAIR_EVIDENCE)) {
-            if ((Get-FileHash -LiteralPath (Join-Path $root 'rustc.txt') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $compilerHash) { throw 'Retained compiler identity mismatch' }
+          $newPins = @{
+            'helper-build-receipt.json'='1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27'
+            'inputs.json'='9f3a99600951a7bccebb2eaa6550ab4f48b053f4566c02951d97d11721c41f6e'
+            'retained-helper-tests.json'='b5cf6623dd67736177ba0e9f8f1708d62dc7ea5a2565d3327b34a1f0d10ba5c8'
+            'rustc.txt'='abdc1bc489c2aeee378732c66ad4b8944a35a36ec49db3aaba933c5143547a6e'
           }
-          if ($env:ImageVersion -ne '20261129.326.1') { throw 'Hosted image changed; retained comparison requires review' }
-          $b = Get-Content (Join-Path $baseline 'inputs.json') -Raw | ConvertFrom-Json
-          $p = Get-Content (Join-Path $patched 'inputs.json') -Raw | ConvertFrom-Json
-          if ($b.input_commit -ne '2f06d294b55203c401743b2a067021f4baaaafb1' -or $b.run_id -ne '47812295868' -or $p.input_commit -ne '09a7e2b66951f130a8af097aabb6fea1e5a4f1b9' -or $p.run_id -ne '47807605027') { throw 'Retained run identity mismatch' }
-          foreach ($receipt in @($b,$p)) {
-            if ($receipt.status -ne 'INPUTS_VERIFIED' -or $receipt.run_attempt -ne '1' -or $receipt.upstream_commit -ne $env:STABLE_GIT_COMMIT -or $receipt.patch_sha256 -ne '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf' -or $receipt.lock_sha256 -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb' -or $receipt.runner_image -ne $env:ImageVersion -or $receipt.target -ne 'x86_64-pc-windows-msvc') { throw 'Retained source or runner mismatch' }
+          foreach ($name in $newPins.Keys) { RequireHash (Join-Path $new $name) $newPins[$name] 65536 }
+          $oldPins = @{
+            'inputs.json'='5e840b5589defa0164d8a0fb8f223b1d8b07c2feda886014a305597c7793bd0f'
+            'executables.json'='0b4bbfe0d80d2eb5f02fcbbdd006868af99d8daa9b384700e3716c7bf4d82fd6'
+            'backend-result.json'='7189eda5794dd5bd53533f7962f8c14a116da8d42601e9bf7868a2ef5611a76f'
+            'native-normal-exit.log'='022e855a6015ea1376448191955b311d942cd7e6f0d801a9c98ba68e3f11724f'
+            'rustc.txt'='abdc1bc489c2aeee378732c66ad4b8944a35a36ec49db3aaba933c5143547a6e'
+            'retained_backend_tests.rs'='b98777e09439b1b89c735c20ef4014caa6239cb38c583ddc99cc0187b317be6d'
+            'finite_capture_child.rs'='c7560ad1b1d7f7b2615e5b330d0030aed41f52c4af6f32462a78aabeeac6041f'
           }
-          $failure = Get-Content (Join-Path $baseline 'baseline-normal-exit.json') -Raw | ConvertFrom-Json
-          if ($failure.status -ne 'KNOWN_NORMAL_EXIT_FIXTURE_FAILURE' -or $failure.exit_code -ne 101 -or $failure.capture_patch_applied -ne $false -or $failure.original_fixture_unchanged -ne $true -or $failure.log_sha256 -ne '31dc25c980390d2297194a3ae2fd1e28a0f8e545d579d2e93a43c69d160fa027') { throw 'Retained baseline classification mismatch' }
-          $baseLog = Get-Content (Join-Path $baseline 'baseline-normal-exit.log') -Raw
-          $patchedLog = Get-Content (Join-Path $patched 'legacy-lifecycle.log') -Raw
-          foreach ($log in @($baseLog,$patchedLog)) {
-            if ($log -notmatch 'sandbox descendant did not survive normal capture exit' -or $log -notmatch 'Definition of new types is not supported in this language mode' -or $log -match 'skipping') { throw 'Retained failure signature mismatch' }
+          foreach ($name in $oldPins.Keys) { RequireHash (Join-Path $old $name) $oldPins[$name] 65536 }
+          $build = Get-Content (Join-Path $new 'helper-build-receipt.json') -Raw | ConvertFrom-Json
+          if ($build.status -ne 'BUILT_HELPERS_WITH_RETAINED_TESTS' -or $build.input_commit -ne 'c762b455c21aee1cc13bf32f883a0ee16ef6c5e5' -or $build.run_id -ne '47897726534' -or $build.upstream_commit -ne '740e5af33c71225640e0c1c1555c514c2c93ab74' -or $build.patch_sha256 -ne '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf' -or $build.lock_sha256 -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb') { throw 'New build provenance mismatch' }
+          $input = Get-Content (Join-Path $old 'inputs.json') -Raw | ConvertFrom-Json
+          $prior = Get-Content (Join-Path $old 'backend-result.json') -Raw | ConvertFrom-Json
+          if ($input.run_id -ne '47819581079' -or $input.input_commit -ne 'e3acefab95640364d4684a2b3b8f0447619ab9e2' -or $input.runner_image -ne $env:ImageVersion -or $prior.status -ne 'HOSTED_RETAINED_MATRIX_AND_NEW_LIFECYCLE_PASSED') { throw 'Retained fixture provenance mismatch' }
+          $expected = @{
+            'codex-command-runner.exe'=@(8196608,'7157d5fa65113679e542ad531df7d1280d0adbfa5f7b923cd87a4b28a2c2bab5')
+            'codex-command-runner.pdb'=@(38682624,'80f578e3a6e2d78b87e34dc220c5fe6312ae91bb04dca3c0c26a57eb02eb044c')
+            'codex-windows-sandbox-setup.exe'=@(17702400,'e7890ce02789d3f679e25fbdb04e205b53e5de29c9c3d4cdd389d09242fce505')
+            'codex-windows-sandbox-setup.pdb'=@(69423104,'7cf7d694759f83464561bcc650c8fbf1d7179b4591db53dbe772c75a13b8dd92')
           }
-          if ($baseLog -notmatch 'test result: FAILED\. 0 passed; 1 failed;' -or $patchedLog -notmatch 'test result: FAILED\. 1 passed; 1 failed;' -or $patchedLog -notmatch 'legacy_capture_cancellation_terminates_descendants_without_timeout \.\.\. ok') { throw 'Retained executed test counts mismatch' }
-          $retained = Join-Path $env:REPAIR_EVIDENCE 'retained-lifecycle-evidence'
-          New-Item -ItemType Directory -Path $retained | Out-Null
-          foreach ($pin in $pins) {
-            $prefix = if ($pin[0] -eq $baseline) { 'unpatched-' } else { 'patched-' }
-            $destination = Join-Path $retained ($prefix + $pin[1])
-            Copy-Item -LiteralPath (Join-Path $pin[0] $pin[1]) -Destination $destination
-            if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pin[2]) { throw 'Retained evidence readback mismatch' }
+          if ($build.files.Count -ne 4 -or (@(Get-ChildItem (Join-Path $new 'binaries') -Force).Count) -ne 4) { throw 'New helper count mismatch' }
+          $seen = @{}
+          foreach ($entry in $build.files) {
+            if (-not $expected.ContainsKey($entry.name) -or $seen.ContainsKey($entry.name) -or $entry.bytes -ne $expected[$entry.name][0] -or $entry.sha256 -ne $expected[$entry.name][1]) { throw 'New helper manifest mismatch' }
+            $seen[$entry.name]=$true
+            RequireHash (Join-Path $new "binaries/$($entry.name)") $entry.sha256 $entry.bytes
           }
-          [ordered]@{status='CROSS_RUN_RETAINED_UNPATCHED_AND_PATCHED_FAILURE';baseline_run='47812295868';patched_run='47807605027';baseline_capture_patch_applied=$false;original_fixture_passed=$false;same_runner=$false;same_recorded_runner_image=$true;same_recorded_compiler=$true;retained_cancellation_passes=1;policy_relaxed=$false;root_cause_proved=$false;tests_repeated=$false} | ConvertTo-Json | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'lifecycle-comparison.json') -Encoding utf8
-      - name: Download the retained native matrix and test executable
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: windows-backend-evidence-47816441745-1
-          run-id: 47816441745
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/retained-native-matrix
-      - name: Verify twelve passes and reuse the unchanged test executable
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $retained = Join-Path $env:RUNNER_TEMP 'retained-native-matrix'
-          $pins = @{
-            'inputs.json' = '06b977e319f4a889998abd7628b0064d4ac10f72d424602247de2d0eaf866dc2'
-            'patched-executables.json' = '4c3e550c4788c73a43b8004fa408c44544069ae3365d558e0ba6928a4cedcb2a'
-            'finite-capture.log' = '5ce0b221f8cb02b1cf0d2edabdfe5dd5c421e05aa66145ae441a576d0c211a45'
-            'rustc.txt' = 'abdc1bc489c2aeee378732c66ad4b8944a35a36ec49db3aaba933c5143547a6e'
-            'retained_backend_tests.rs' = 'b98777e09439b1b89c735c20ef4014caa6239cb38c583ddc99cc0187b317be6d'
-            'capture.patch' = '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf'
-            'Cargo.lock' = '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb'
-            'synthetic-test-binaries/codex_windows_sandbox-2c83a68cef6a1239.exe' = '21c3810d510ab644472250ed0bf60d1ef0ab77cd36a55d7dbbaf5e96df5fe460'
-          }
-          foreach ($name in $pins.Keys) {
-            if ((Get-FileHash -LiteralPath (Join-Path $retained $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$name]) { throw 'Retained native evidence mismatch' }
-          }
-          $input = Get-Content (Join-Path $retained 'inputs.json') -Raw | ConvertFrom-Json
-          if ($input.input_commit -ne '05bbe7989599a67b728f7ed167236e687b38824e' -or $input.run_id -ne '47816441745' -or $input.run_attempt -ne '1' -or $input.upstream_commit -ne $env:STABLE_GIT_COMMIT -or $input.runner_image -ne $env:ImageVersion -or $input.patch_sha256 -ne $pins['capture.patch'] -or $input.lock_sha256 -ne $pins['Cargo.lock']) { throw 'Retained native source binding mismatch' }
-          $log = Get-Content (Join-Path $retained 'finite-capture.log') -Raw
-          if ($log -notmatch 'test result: FAILED\. 2 passed; 1 failed;' -or $log -match 'skipping' -or $log -notmatch 'descendant exit not observed') { throw 'Retained native result classification mismatch' }
-          if ([regex]::Matches($log,'FINITE_CAPTURE_PASS backend=').Count -ne 12) { throw 'Retained twelve cases missing' }
-          foreach ($backend in @('Elevated','Legacy')) {
-            foreach ($case in @('Prefix','Zero','Uncapped','Compatibility','Timeout','Cancellation')) {
-              if ([regex]::Matches($log,"FINITE_CAPTURE_PASS backend=$backend case=$case ").Count -ne 1) { throw 'Retained case identity mismatch' }
-            }
-          }
-          $stage = Join-Path $env:RUNNER_TEMP 'retained-native-test-stage'
-          if (Test-Path -LiteralPath $stage) { throw 'Fresh native staging directory required' }
+          $stage = Join-Path $env:RUNNER_TEMP 'new-helper-test-stage'
+          if (Test-Path -LiteralPath $stage) { throw 'Fresh fixture stage required' }
           New-Item -ItemType Directory -Path $stage | Out-Null
-          $source = Join-Path $retained 'synthetic-test-binaries/codex_windows_sandbox-2c83a68cef6a1239.exe'
-          $testExe = Join-Path $stage 'codex_windows_sandbox-2c83a68cef6a1239.exe'
-          Copy-Item -LiteralPath $source -Destination $testExe
-          if ((Get-Item -LiteralPath $testExe).Length -ne 12685824 -or (Get-FileHash -LiteralPath $testExe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins['synthetic-test-binaries/codex_windows_sandbox-2c83a68cef6a1239.exe']) { throw 'Retained test executable readback mismatch' }
           $resources = Join-Path $stage 'codex-resources'
           New-Item -ItemType Directory -Path $resources | Out-Null
-          foreach ($name in @('codex-windows-sandbox-setup.exe','codex-command-runner.exe')) {
-            if (Test-Path (Join-Path $stage $name)) { throw 'Unexpected sibling helper shadow' }
-            $source = Join-Path $env:RUNNER_TEMP "verified-repair-build/binaries/$name"
-            $destination = Join-Path $resources $name
-            Copy-Item -LiteralPath $source -Destination $destination
-            if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) { throw 'Retained helper staging mismatch' }
+          $testName='codex_windows_sandbox-2c83a68cef6a1239.exe'
+          $testSource=Join-Path $old "synthetic-test-binaries/$testName"
+          $childSource=Join-Path $old 'synthetic-test-binaries/finite-capture-child.exe'
+          RequireHash $testSource '21c3810d510ab644472250ed0bf60d1ef0ab77cd36a55d7dbbaf5e96df5fe460' 12685824
+          RequireHash $childSource '0a7355fb45606340551f16b64936d597d157c1fbfd67b8b776dec9c698e79300' 241152
+          $testExe=Join-Path $stage $testName
+          Copy-Item -LiteralPath $testSource -Destination $testExe
+          Copy-Item -LiteralPath $childSource -Destination (Join-Path $resources 'finite-capture-child.exe')
+          RequireHash $testExe '21c3810d510ab644472250ed0bf60d1ef0ab77cd36a55d7dbbaf5e96df5fe460' 12685824
+          RequireHash (Join-Path $resources 'finite-capture-child.exe') '0a7355fb45606340551f16b64936d597d157c1fbfd67b8b776dec9c698e79300' 241152
+          foreach ($name in @('codex-command-runner.exe','codex-windows-sandbox-setup.exe')) {
+            if (Test-Path (Join-Path $stage $name)) { throw 'Unexpected helper shadow' }
+            Copy-Item -LiteralPath (Join-Path $new "binaries/$name") -Destination (Join-Path $resources $name)
+            RequireHash (Join-Path $resources $name) $expected[$name][1] $expected[$name][0]
           }
-          foreach ($name in @('inputs.json','patched-executables.json','finite-capture.log')) {
-            Copy-Item -LiteralPath (Join-Path $retained $name) -Destination (Join-Path $env:REPAIR_EVIDENCE ('retained-native-' + $name))
-          }
+          if (@(Get-ChildItem $resources -Force).Count -ne 3 -or @(Get-ChildItem $stage -File -Force).Count -ne 1) { throw 'Staged member allowlist mismatch' }
+          foreach ($name in $newPins.Keys) { Copy-Item -LiteralPath (Join-Path $new $name) -Destination (Join-Path $env:REPAIR_EVIDENCE "new-$name") }
+          foreach ($name in $oldPins.Keys) { Copy-Item -LiteralPath (Join-Path $old $name) -Destination (Join-Path $env:REPAIR_EVIDENCE "retained-$name") }
           "BACKEND_TEST_EXE=$testExe" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          "NATIVE_FIXTURE_EXE=$(Join-Path $resources 'finite-capture-child.exe')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Compile only the corrected standalone native fixture
-        working-directory: codex-rs
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $source = Join-Path $env:RUNNER_TEMP 'repair-public-inputs/finite_capture_child.rs'
-          rustc +1.95.0-x86_64-pc-windows-msvc --edition=2024 --target x86_64-pc-windows-msvc -O -C debuginfo=line-tables-only $source -o $env:NATIVE_FIXTURE_EXE
-          if ($LASTEXITCODE -ne 0) { throw 'Corrected native fixture compilation failed' }
-          $files = @($env:BACKEND_TEST_EXE,$env:NATIVE_FIXTURE_EXE) | ForEach-Object { [ordered]@{name=[IO.Path]::GetFileName($_);bytes=(Get-Item -LiteralPath $_).Length;sha256=(Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()} }
-          $files | ConvertTo-Json | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'executables.json') -Encoding utf8
-          $bins = Join-Path $env:REPAIR_EVIDENCE 'synthetic-test-binaries'
-          New-Item -ItemType Directory -Path $bins | Out-Null
-          Copy-Item -LiteralPath $env:BACKEND_TEST_EXE -Destination $bins
-          Copy-Item -LiteralPath $env:NATIVE_FIXTURE_EXE -Destination $bins
-      - name: Run only the corrected native normal-exit lifecycle case
+      - name: Exercise only six elevated cases against the new helpers
         timeout-minutes: 5
-        working-directory: codex-rs
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          & $env:BACKEND_TEST_EXE retained_backend_tests::legacy_native_descendant_survives_normal_exit --exact --test-threads=1 --nocapture 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'native-normal-exit.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Native normal-exit lifecycle failed' }
-          $log = Get-Content (Join-Path $env:REPAIR_EVIDENCE 'native-normal-exit.log') -Raw
-          if ($log -notmatch 'test result: ok\. 1 passed; 0 failed;' -or $log -match 'skipping' -or [regex]::Matches($log,'NATIVE_NORMAL_EXIT_PASS ').Count -ne 1) { throw 'Exactly one actual native lifecycle pass required' }
-          [ordered]@{status='HOSTED_RETAINED_MATRIX_AND_NEW_LIFECYCLE_PASSED';input_commit=$env:GITHUB_SHA;upstream_commit=$env:STABLE_GIT_COMMIT;retained_test_source_commit='05bbe7989599a67b728f7ed167236e687b38824e';retained_matrix_source_run='47816441745';retained_test_executable_sha256='21c3810d510ab644472250ed0bf60d1ef0ab77cd36a55d7dbbaf5e96df5fe460';retained_helper_build_run='47803813601';retained_finite_capture_cases=12;new_native_normal_exit_cases=1;retained_helper_test_passes=3;retained_cancellation_passes=1;retained_matrix_repeated=$false;original_normal_exit_fixture_passed=$false;policy_relaxed=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'backend-result.json') -Encoding utf8
-      - name: Preserve only allowlisted synthetic evidence
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          & $env:BACKEND_TEST_EXE retained_backend_tests::elevated_finite_capture_matrix --exact --test-threads=1 --nocapture 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'new-helper-elevated-six.log')
+          if ($LASTEXITCODE -ne 0) { throw 'New helper elevated capture failed' }
+          $log=Get-Content (Join-Path $env:REPAIR_EVIDENCE 'new-helper-elevated-six.log') -Raw
+          if ($log -notmatch 'test result: ok\. 1 passed; 0 failed;' -or $log -match 'skipping' -or [regex]::Matches($log,'FINITE_CAPTURE_PASS backend=').Count -ne 6) { throw 'Exactly six actual elevated cases required' }
+          foreach ($case in @('Prefix','Zero','Uncapped','Compatibility','Timeout','Cancellation')) {
+            if ([regex]::Matches($log,"FINITE_CAPTURE_PASS backend=Elevated case=$case ").Count -ne 1) { throw 'New elevated case missing' }
+          }
+          [ordered]@{status='NEW_HELPER_ELEVATED_SIX_CASES_PASSED';run_id=$env:GITHUB_RUN_ID;input_commit=$env:GITHUB_SHA;helper_build_run='47897726534';helper_build_commit='c762b455c21aee1cc13bf32f883a0ee16ef6c5e5';helper_build_receipt_sha256='1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27';retained_fixture_run='47819581079';retained_test_executable_sha256='21c3810d510ab644472250ed0bf60d1ef0ab77cd36a55d7dbbaf5e96df5fe460';retained_child_sha256='0a7355fb45606340551f16b64936d597d157c1fbfd67b8b776dec9c698e79300';new_elevated_cases=6;legacy_matrix_repeated=$false;legacy_cancellation_regression_repeated=$false;normal_exit_repeated=$false;test_crate_or_fixture_recompiled=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false;runner_image=$env:ImageVersion} | ConvertTo-Json | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'new-helper-result.json') -Encoding utf8
+      - name: Preserve only bounded synthetic evidence
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
-          name: windows-backend-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/backend-evidence/
+          name: windows-new-helper-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/new-helper-evidence/
           if-no-files-found: warn
           retention-days: 7
