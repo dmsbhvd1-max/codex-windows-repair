@@ -1,4 +1,4 @@
-//! Inactive M1-only case V6. Include as a child module of retained_backend_tests.
+//! Inactive M1-only case V7. Include as a child module of retained_backend_tests.
 //! Preserve disposable directories if capture unwinds or Job settlement is unknown.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use crate::m1_capture_observation as obs;
 
 #[test]
-fn legacy_m1_simultaneous_capture_attribution_v6() {
+fn legacy_m1_simultaneous_capture_attribution_v7() {
     require_disposable_runner();
     require_staged_helpers();
     let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
@@ -85,6 +85,18 @@ fn legacy_m1_simultaneous_capture_attribution_v6() {
         slots[0].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member),
         slots[1].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member),
         slots[2].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member));
+    if let (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) = (&slots[0], &slots[1], &slots[2]) {
+        println!("M1_ROOT_STATUS before_known={} exit_known={} before_wait={:?} exit_wait={:?} exit_wait_error={:?} exit_query={:?} exit_code={:?} exit_error={:?}",
+            a.root_id_known, b.root_id_known, a.root_wait_status, b.root_wait_status,
+            b.root_wait_error, b.root_exit_query_ok, b.root_exit_code, b.root_exit_error);
+        println!("M1_JOB_COUNTS before_total={} exit_total={} drained_total={}",
+            a.total_processes, b.total_processes, c.total_processes);
+        if let Some(m) = &c.members {
+            println!("M1_JOB_LIST query_ok={} query_error={:?} returned_bytes={} assigned={} listed={} complete={} root_id_known={} root_pid_matches={} host_pid_matches={} other_pid_count={}",
+                m.query_ok, m.query_error, m.returned_bytes, m.assigned, m.listed, m.complete, m.root_id_known,
+                m.root_pid_matches, m.host_pid_matches, m.other_pid_count);
+        }
+    }
     assert!(settled && ready, "M1 settlement or producer marker missing");
     assert!(capture.is_ok(), "M1 capture failed; diagnostics withheld");
     let capture = capture.unwrap_or_else(|_| unreachable!());
@@ -103,6 +115,11 @@ fn legacy_m1_simultaneous_capture_attribution_v6() {
     assert!(outside_job, "M1 outside-Job host attribution unestablished");
     assert_eq!(a.root_is_member, Some(true));
     assert_eq!(b.root_is_member, Some(true));
+    assert_eq!(b.root_wait_status, Some(0));
+    assert_eq!(b.root_exit_query_ok, Some(true));
+    assert_eq!(b.root_exit_code, Some(23));
+    let members = c.members.as_ref().expect("M1 member snapshot missing");
+    assert!(members.complete && members.root_id_known && members.assigned == 0);
     assert_eq!(c.root_is_member, None);
     assert_eq!(c.active_processes, 0);
     println!("M1_MEASUREMENT baseline={} sampled_peak={} active_interval_sampled_peak={} after={} active_interval_samples={} before={a:?} exit={b:?} drained={c:?}",

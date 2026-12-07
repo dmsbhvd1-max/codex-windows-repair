@@ -7,10 +7,11 @@ pub(crate) use observe::JobObservation;
 type Slots = [Option<io::Result<JobObservation>>; 3];
 thread_local! {
     static ACTIVE: RefCell<Option<Slots>> = const { RefCell::new(None) };
+    static ROOT_ID: RefCell<Option<u32>> = const { RefCell::new(None) };
 }
 struct Reset;
 impl Drop for Reset {
-    fn drop(&mut self) { ACTIVE.with(|s| { *s.borrow_mut() = None; }); }
+    fn drop(&mut self) { ACTIVE.with(|s| { *s.borrow_mut() = None; }); ROOT_ID.with(|s| { *s.borrow_mut() = None; }); }
 }
 pub(crate) fn with_observation<T>(f: impl FnOnce() -> T) -> (T, Slots) {
     ACTIVE.with(|s| {
@@ -19,6 +20,7 @@ pub(crate) fn with_observation<T>(f: impl FnOnce() -> T) -> (T, Slots) {
         *slot = Some(std::array::from_fn(|_| None));
     });
     let _reset = Reset;
+    ROOT_ID.with(|s| { *s.borrow_mut() = None; });
     let value = f();
     let slots = ACTIVE.with(|s| s.borrow_mut().take().expect("M1 slots"));
     (value, slots)
@@ -29,7 +31,12 @@ pub(crate) unsafe fn sample(index: usize, job: HANDLE, root: Option<HANDLE>) {
         if let Ok(mut slot) = s.try_borrow_mut() {
             if let Some(place) = slot.as_mut().and_then(|x| x.get_mut(index)) {
                 if place.is_none() {
-                    *place = Some(unsafe { observe::observe_held_job(job, root) });
+                    if index == 0 {
+                        let id = root.and_then(|handle| unsafe { observe::process_id(handle) });
+                        ROOT_ID.with(|s| { *s.borrow_mut() = id; });
+                    }
+                    let known_root_id = ROOT_ID.with(|s| *s.borrow());
+                    *place = Some(unsafe { observe::observe_held_job(job, root, known_root_id) });
                 }
             }
         }

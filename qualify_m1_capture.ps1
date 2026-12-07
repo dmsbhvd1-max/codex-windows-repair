@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $evidence = Join-Path $env:RUNNER_TEMP 'm1-evidence'
 $raw = Join-Path $env:RUNNER_TEMP 'm1-private-output'
-$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v6'
+$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v7'
 function PutJson([string]$name, $value) {
     $p = Join-Path $evidence $name
     $b = [Text.UTF8Encoding]::new($false).GetBytes(($value | ConvertTo-Json -Depth 8))
@@ -100,7 +100,7 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
             $line = $original
             $prefix = "test $name ... "
             if ($line.StartsWith($prefix)) { $line = $line.Substring($prefix.Length) }
-            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
+            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ROOT_STATUS|JOB_COUNTS|JOB_LIST|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
                 $safe.Add($line)
             } elseif ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$') {
                 $passSummaries++
@@ -113,6 +113,9 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
     } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
 $checks = @(
+    @($safe | Where-Object { $_ -cmatch '^M1_ROOT_STATUS before_known=true exit_known=true before_wait=Some\((0|258)\) exit_wait=Some\(0\) exit_wait_error=None exit_query=Some\(true\) exit_code=Some\(23\) exit_error=None$' }).Count -eq 1
+    @($safe | Where-Object { $_ -ceq 'M1_JOB_COUNTS before_total=1 exit_total=1 drained_total=1' }).Count -eq 1
+    @($safe | Where-Object { $_ -cmatch '^M1_JOB_LIST query_ok=true query_error=None returned_bytes=(8|9|[1-9][0-9]|1[0-2][0-9]|13[0-6]) assigned=0 listed=0 complete=true root_id_known=true root_pid_matches=0 host_pid_matches=0 other_pid_count=0$' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_BOUNDARY initial_root=Some(true) exit_root=Some(true) drained_active=Some(0) host_before=Some(false) host_exit=Some(false) host_drained=Some(false)' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_PRECHECK held_job_settled=true ready=true cleanup_not_attempted=true' }).Count -eq 1
     @($safe | Where-Object { $_ -cmatch '^M1_OBSERVATION_STATUS before=true exit=true drained=true baseline=true after=true active=true active_samples=[1-9][0-9]* failures=0$' }).Count -eq 1
