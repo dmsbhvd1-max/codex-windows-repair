@@ -1,4 +1,4 @@
-//! Inactive M1-only case V8. Include as a child module of retained_backend_tests.
+//! Inactive M1-only natural-settlement case V9. Include as a child module of retained_backend_tests.
 //! Preserve disposable directories if capture unwinds or Job settlement is unknown.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use crate::m1_capture_observation as obs;
 
 #[test]
-fn legacy_m1_simultaneous_capture_attribution_v8() {
+fn legacy_m1_simultaneous_capture_attribution_v9() {
     require_disposable_runner();
     require_staged_helpers();
     let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
@@ -25,7 +25,7 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
     let workspace = workspace.keep();
     let done = AtomicBool::new(false);
     let (tx, rx) = sync_channel(1);
-    let ((capture, slots), (baseline, peak, active_peak, during, failures)) = std::thread::scope(|scope| {
+    let ((capture, slots, settlement), (baseline, peak, active_peak, during, failures)) = std::thread::scope(|scope| {
         let done_ref = &done;
         let sample_root = &root;
         let sampler = scope.spawn(move || {
@@ -65,10 +65,10 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
     let after = obs::host_private_commit().ok();
     let ready = root.join("m1-ready").is_file();
     // Do not claim cleanup if held-Job accounting is missing or nonzero.
-    let settled = slots[0].as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| s.root_is_member == Some(true))
+    let immediate_settled = slots[0].as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| s.root_is_member == Some(true))
         && slots[2].as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|s| s.active_processes == 0);
     // Report settlement before assertions, but keep evidence until ALL checks pass.
-    println!("M1_PRECHECK held_job_settled={settled} ready={ready} cleanup_not_attempted=true");
+    println!("M1_PRECHECK held_job_settled={immediate_settled} ready={ready} cleanup_not_attempted=true");
     // Emit only structural status, even if an assertion subsequently fails.
     // No paths, command data, or raw process output are published.
     println!("M1_OBSERVATION_STATUS before={} exit={} drained={} baseline={} after={} active={} active_samples={} failures={}",
@@ -76,7 +76,7 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
         slots[1].as_ref().is_some_and(|r| r.is_ok()),
         slots[2].as_ref().is_some_and(|r| r.is_ok()),
         baseline.is_some(), after.is_some(), active_peak.is_some(), during, failures);
-    // Preserve exact structural boundary values before the unchanged refusal.
+    // Preserve the immediate structural boundary, even if later settlement succeeds.
     // No path, output payload, identity token, or process command is emitted.
     println!("M1_BOUNDARY initial_root={:?} exit_root={:?} drained_active={:?} host_before={:?} host_exit={:?} host_drained={:?}",
         slots[0].as_ref().and_then(|r| r.as_ref().ok()).and_then(|s| s.root_is_member),
@@ -100,7 +100,7 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
             }
         }
     }
-    // Retain these existing finite measurements before settlement can refuse.
+    // Retain finite capture measurements even if natural settlement later refuses.
     // Their presence does not promote this test or its cleanup to a pass.
     let observed = capture.as_ref().ok();
     println!("M1_CAPTURE_STATUS result_ok={} exit_code={:?} timed_out={:?} stdout_bytes={:?} stderr_bytes={:?} stdout_prefix={:?} stderr_prefix={:?}",
@@ -109,7 +109,19 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
         observed.map(|v| v.stdout.iter().enumerate().all(|(i,b)| *b == (i%256) as u8)),
         observed.map(|v| v.stderr.iter().enumerate().all(|(i,b)| *b == 255-(i%256) as u8)));
     println!("M1_HOST_MEMORY baseline={baseline:?} sampled_peak={peak} active_interval_sampled_peak={active_peak:?} after={after:?} active_samples={during} failures={failures}");
-    assert!(settled && ready, "M1 settlement or producer marker missing");
+    // V9 is a new eventual-settlement contract. V8 and its immediate failure
+    // remain retained. These checks cannot manufacture an immediate-zero result.
+    if let Some(later) = &settlement { println!("M1_SETTLEMENT observation={later:?}"); }
+    let later = settlement.as_ref();
+    let within_budget = later.is_some_and(|s| s.budget_ms == 5_000 && s.elapsed_ms <= 5_000);
+    let sample_count_bounded = later.is_some_and(|s| s.maximum_samples == 101 && s.interval_ms == 50 && s.samples > 0 && s.samples <= 101);
+    let observations_valid = later.is_some_and(|s| !s.observation_failed && s.error_code.is_none() && s.root_id_known);
+    let complete_empty_list = later.is_some_and(|s| s.final_list_complete && s.final_assigned == Some(0) && s.final_listed == Some(0));
+    let capture_host_outside = later.is_some_and(|s| s.final_host_member == Some(false));
+    let reached_empty = later.is_some_and(|s| s.reached_empty && s.final_active == Some(0));
+    println!("M1_SETTLEMENT_STATUS reached_empty={reached_empty} within_budget={within_budget} observations_valid={observations_valid} complete_empty_list={complete_empty_list} capture_host_outside={capture_host_outside} sample_count_bounded={sample_count_bounded}");
+    let settled = reached_empty && within_budget && observations_valid && complete_empty_list && capture_host_outside && sample_count_bounded;
+    assert!(settled && ready, "M1 bounded natural settlement or producer marker missing");
     assert!(capture.is_ok(), "M1 capture failed; diagnostics withheld");
     let capture = capture.unwrap_or_else(|_| unreachable!());
     assert_eq!(capture.exit_code, 23);
@@ -131,10 +143,20 @@ fn legacy_m1_simultaneous_capture_attribution_v8() {
     assert_eq!(b.root_exit_query_ok, Some(true));
     assert_eq!(b.root_exit_code, Some(23));
     let members = c.members.as_ref().expect("M1 member snapshot missing");
-    assert!(members.complete && members.root_id_known && members.assigned == 0);
+    assert!(members.query_ok && members.complete && members.root_id_known);
     assert_eq!(c.root_is_member, None);
-    assert_eq!(c.active_processes, 0);
-    println!("M1_MEASUREMENT baseline={} sampled_peak={} active_interval_sampled_peak={} after={} active_interval_samples={} before={a:?} exit={b:?} drained={c:?}",
+    let later = settlement.as_ref().expect("M1 bounded settlement missing");
+    // Lifetime totals may include exited system helpers. They must not regress;
+    // they are not substituted for final active=0 and a complete empty list.
+    let nondecreasing = a.total_processes > 0 && a.total_processes <= b.total_processes
+        && b.total_processes <= c.total_processes && later.lifetime_totals_nondecreasing
+        && later.final_total.is_some_and(|total| total >= c.total_processes);
+    println!("M1_LIFETIME_TOTALS nondecreasing={nondecreasing}");
+    assert!(nondecreasing, "M1 lifetime accounting inconsistent");
+    assert_eq!(later.final_active, Some(0));
+    assert_eq!(later.final_assigned, Some(0));
+    assert_eq!(later.final_listed, Some(0));
+    println!("M1_MEASUREMENT baseline={} sampled_peak={} active_interval_sampled_peak={} after={} active_interval_samples={} before={a:?} exit={b:?} drained={c:?} settlement={later:?}",
         baseline.unwrap(), peak, active_peak.unwrap(), after.unwrap(), during);
     // Only a fully qualified observation may remove these two fixture-owned trees.
     // A failing assertion above leaves both paths available for failure collection.

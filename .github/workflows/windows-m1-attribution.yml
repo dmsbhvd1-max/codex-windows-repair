@@ -1,4 +1,4 @@
-name: Qualify M1 V8 held member classification
+name: Qualify M1 V9 bounded natural settlement
 on:
   push:
     branches: [recovery-20261207]
@@ -52,11 +52,11 @@ jobs:
             'release-lock.patch'='d12d30883acab0b1cd4b8c842bfb042b2892b04cc06335497f1beefaed39eef2'
             'm1-test-only.patch'='74c210642155a264040529aea9298a2b1ee3908c3cd1cc816a3d25e4216d719f'
             'm1_retained_backend_tests.rs'='d1ff3fdc0f58cee31b8daeadd6713959c46d38785e4ff265b14a7ebdf16adbb0'
-            'm1_case.rs'='c0f0d5786cd1b7f8f7965dd5d44ee6a4ae34edc3f6bc1cca91f2245e9185ffb7'
-            'm1_capture_observation.rs'='960ad359b93473487f4e357e4ef1e1d5e8e3e8685290480abad40937d2581e03'
-            'm1_observe.rs'='b2bd760ba98c18a020e380d6ab70483042701463739ba7bf1971a4df978dc19b'
+            'm1_case.rs'='d1537fc91c7b766853452e4a50715abd71c09c540c7cfb46e5baf064de7cb601'
+            'm1_capture_observation.rs'='b2b504ef8442e7f682e112aef19d147e2c5a475a05537789be9525b2036183cf'
+            'm1_observe.rs'='04090a5434bf160458639a1c37a7967fa83f1e6b64b8d5a9e93425be65ad68a0'
             'm1_capture_child.rs'='2d31fa65432e66ed10af291df5917d3c17ec1e77dac46d83d6edeedbaa253fb5'
-            'qualify_m1_capture.ps1'='1493a246899c7f72119d917cfe159a8862029501fad72e8d6d12faa1f4d4e3f6'
+            'qualify_m1_capture.ps1'='c5bc8abca8abf3b18fa8f67a192e90c74e65f3f3693aabeb3c9f7ec9890b7760'
           }
           foreach($leaf in $pins.Keys) {
             $p=Join-Path $inputs $leaf

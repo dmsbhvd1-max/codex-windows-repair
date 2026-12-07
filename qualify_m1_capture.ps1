@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $evidence = Join-Path $env:RUNNER_TEMP 'm1-evidence'
 $raw = Join-Path $env:RUNNER_TEMP 'm1-private-output'
-$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v8'
+$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v9'
 function PutJson([string]$name, $value) {
     $p = Join-Path $evidence $name
     $b = [Text.UTF8Encoding]::new($false).GetBytes(($value | ConvertTo-Json -Depth 8))
@@ -100,7 +100,7 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
             $line = $original
             $prefix = "test $name ... "
             if ($line.StartsWith($prefix)) { $line = $line.Substring($prefix.Length) }
-            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ROOT_STATUS|JOB_COUNTS|JOB_LIST|MEMBER_STATUS|CAPTURE_STATUS|HOST_MEMORY|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
+            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ROOT_STATUS|JOB_COUNTS|JOB_LIST|MEMBER_STATUS|CAPTURE_STATUS|HOST_MEMORY|SETTLEMENT|SETTLEMENT_STATUS|LIFETIME_TOTALS|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
                 $safe.Add($line)
             } elseif ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$') {
                 $passSummaries++
@@ -114,18 +114,20 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
 }
 $checks = @(
     @($safe | Where-Object { $_ -cmatch '^M1_ROOT_STATUS before_known=true exit_known=true before_wait=Some\((0|258)\) exit_wait=Some\(0\) exit_wait_error=None exit_query=Some\(true\) exit_code=Some\(23\) exit_error=None$' }).Count -eq 1
-    @($safe | Where-Object { $_ -ceq 'M1_JOB_COUNTS before_total=1 exit_total=1 drained_total=1' }).Count -eq 1
-    @($safe | Where-Object { $_ -cmatch '^M1_JOB_LIST query_ok=true query_error=None returned_bytes=(8|9|[1-9][0-9]|1[0-2][0-9]|13[0-6]) assigned=0 listed=0 complete=true root_id_known=true root_pid_matches=0 host_pid_matches=0 other_pid_count=0$' }).Count -eq 1
-    @($safe | Where-Object { $_ -ceq 'M1_BOUNDARY initial_root=Some(true) exit_root=Some(true) drained_active=Some(0) host_before=Some(false) host_exit=Some(false) host_drained=Some(false)' }).Count -eq 1
-    @($safe | Where-Object { $_ -ceq 'M1_PRECHECK held_job_settled=true ready=true cleanup_not_attempted=true' }).Count -eq 1
+    @($safe | Where-Object { $_ -cmatch '^M1_JOB_COUNTS before_total=[1-9][0-9]* exit_total=[1-9][0-9]* drained_total=[1-9][0-9]*$' }).Count -eq 1
+    @($safe | Where-Object { $_ -cmatch '^M1_JOB_LIST query_ok=true query_error=None returned_bytes=(8|9|[1-9][0-9]|1[0-2][0-9]|13[0-6]) assigned=[0-9]+ listed=[0-9]+ complete=true root_id_known=true root_pid_matches=0 host_pid_matches=0 other_pid_count=[0-9]+$' }).Count -eq 1
+    @($safe | Where-Object { $_ -cmatch '^M1_BOUNDARY initial_root=Some\(true\) exit_root=Some\(true\) drained_active=Some\([0-9]+\) host_before=Some\(false\) host_exit=Some\(false\) host_drained=Some\(false\)$' }).Count -eq 1
+    @($safe | Where-Object { $_ -cmatch '^M1_PRECHECK held_job_settled=(true|false) ready=true cleanup_not_attempted=true$' }).Count -eq 1
     @($safe | Where-Object { $_ -cmatch '^M1_OBSERVATION_STATUS before=true exit=true drained=true baseline=true after=true active=true active_samples=[1-9][0-9]* failures=0$' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_ATTRIBUTION capture_host_outside_held_job=true' }).Count -eq 1
     @($safe | Where-Object { $_ -cmatch '^M1_MEASUREMENT baseline=[0-9]+ sampled_peak=[0-9]+ active_interval_sampled_peak=[0-9]+ after=[0-9]+ active_interval_samples=[1-9][0-9]* before=' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_DISPOSITION held_job_settled=true directories_removed=true ready=true' }).Count -eq 1
+    @($safe | Where-Object { $_ -ceq 'M1_SETTLEMENT_STATUS reached_empty=true within_budget=true observations_valid=true complete_empty_list=true capture_host_outside=true sample_count_bounded=true' }).Count -eq 1
+    @($safe | Where-Object { $_ -ceq 'M1_LIFETIME_TOTALS nondecreasing=true' }).Count -eq 1
 )
 $passed = $started -and $exited -and ($exitCode -eq 0) -and $bounded -and $passSummaries -eq 1 -and $rawFiles.Count -eq 2 -and ($checks -notcontains $false)
-$status = if ($passed) { 'ONE_NEW_M1_ATTRIBUTION_TEST_PASSED' } elseif (-not $started) { 'M1_NOT_STARTED' } else { 'M1_FAILED_OR_UNCERTAIN' }
-PutJson 'result.json' ([ordered]@{status=$status;run_id=$env:GITHUB_RUN_ID;input_commit=$env:GITHUB_SHA;test=$name;started=$started;exit_observed=$exited;exit_code=$exitCode;exit_receipt_status=$exitReceiptStatus;raw_files=$rawFiles;bounded_output=$bounded;withheld_nonempty_lines=$rejected;safe_lines=@($safe);passed_checks=$checks;runner_image=$env:ImageVersion;tests_repeated=$false;automatic_retry=$false;other_fixture_launched=$false;fixture_cleanup_claimed=$passed;held_job_settlement_claimed=$passed;runner_disposal_proves_settlement=$false;hard_memory_limit_qualified=$false;descendant_closure_qualified=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false})
+$status = if ($passed) { 'ONE_NEW_M1_BOUNDED_SETTLEMENT_TEST_PASSED' } elseif (-not $started) { 'M1_NOT_STARTED' } else { 'M1_FAILED_OR_UNCERTAIN' }
+PutJson 'result.json' ([ordered]@{status=$status;run_id=$env:GITHUB_RUN_ID;input_commit=$env:GITHUB_SHA;test=$name;started=$started;exit_observed=$exited;exit_code=$exitCode;exit_receipt_status=$exitReceiptStatus;raw_files=$rawFiles;bounded_output=$bounded;withheld_nonempty_lines=$rejected;safe_lines=@($safe);passed_checks=$checks;runner_image=$env:ImageVersion;tests_repeated=$false;automatic_retry=$false;other_fixture_launched=$false;fixture_cleanup_claimed=$passed;held_job_settlement_claimed=$passed;settlement_scope='NATURAL_SAME_HELD_JOB_WITHIN_5000MS_101_SNAPSHOTS';immediate_zero_required=$false;lifetime_total_one_required=$false;v8_reclassified=$false;runner_disposal_proves_settlement=$false;hard_memory_limit_qualified=$false;descendant_closure_qualified=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false})
 Write-Output $status
 if (-not $passed) { exit 1 }
 exit 0

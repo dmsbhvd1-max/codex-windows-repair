@@ -104,7 +104,7 @@ pub(crate) unsafe fn observe_held_job(
         }
         None => (None, None, None),
     };
-    let members = if root.is_none() { Some(unsafe { member_snapshot(job, known_root_id) }) } else { None };
+    let members = if root.is_none() { Some(unsafe { member_snapshot(job, known_root_id, true) }) } else { None };
     Ok(JobObservation {
         limit_flags: limits.BasicLimitInformation.LimitFlags,
         job_memory_limit: limits.JobMemoryLimit,
@@ -135,6 +135,95 @@ pub(crate) fn host_private_commit() -> std::io::Result<usize> {
     Ok(memory.private_usage)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct SettlementObservation {
+    pub budget_ms: u64,
+    pub interval_ms: u64,
+    pub maximum_samples: u32,
+    pub samples: u32,
+    pub elapsed_ms: u128,
+    pub reached_empty: bool,
+    pub observation_failed: bool,
+    pub error_code: Option<u32>,
+    pub final_active: Option<u32>,
+    pub final_total: Option<u32>,
+    pub final_assigned: Option<u32>,
+    pub final_listed: Option<u32>,
+    pub final_list_complete: bool,
+    pub root_id_known: bool,
+    pub final_host_member: Option<bool>,
+    pub lifetime_totals_nondecreasing: bool,
+}
+
+// Test-only natural-settlement observation on the SAME borrowed Job. The caller
+// must first release every process-query handle opened by the immediate sample.
+// No process handle is opened here. No kill, limit, membership or launch changes.
+// Query calls are synchronous; the monotonic budget is checked before/after
+// each snapshot. It bounds acceptance, not an uninterruptible OS call's latency.
+pub(crate) unsafe fn observe_settlement(
+    job: HANDLE, root_id: Option<u32>, previous_total: u32,
+) -> SettlementObservation {
+    use std::time::{Duration, Instant};
+    let budget = Duration::from_millis(5_000);
+    let interval = Duration::from_millis(50);
+    let start = Instant::now();
+    let mut prior_total = previous_total;
+    let mut result = SettlementObservation {
+        budget_ms: 5_000, interval_ms: 50, maximum_samples: 101,
+        lifetime_totals_nondecreasing: true, ..Default::default()
+    };
+    while result.samples < result.maximum_samples && start.elapsed() < budget {
+        result.samples += 1;
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        if unsafe { QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+            (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32, std::ptr::null_mut()) } == 0 {
+            result.error_code = Some(unsafe { GetLastError() });
+            result.observation_failed = true;
+            break;
+        }
+        result.final_active = Some(accounting.ActiveProcesses);
+        result.final_total = Some(accounting.TotalProcesses);
+        if accounting.TotalProcesses < prior_total {
+            result.lifetime_totals_nondecreasing = false;
+            result.observation_failed = true;
+            break;
+        }
+        prior_total = accounting.TotalProcesses;
+        // false is essential: this path does NOT reopen a listed process.
+        let members = unsafe { member_snapshot(job, root_id, false) };
+        result.final_assigned = Some(members.assigned);
+        result.final_listed = Some(members.listed);
+        result.final_list_complete = members.complete;
+        result.root_id_known = members.root_id_known;
+        if !members.query_ok || !members.complete || !members.root_id_known {
+            result.error_code = members.query_error;
+            result.observation_failed = true;
+            break;
+        }
+        match membership(unsafe { GetCurrentProcess() }, job) {
+            Ok(member) => result.final_host_member = Some(member),
+            Err(error) => {
+                result.error_code = error.raw_os_error().map(|e| e as u32);
+                result.observation_failed = true;
+                break;
+            }
+        }
+        if start.elapsed() <= budget && accounting.ActiveProcesses == 0
+            && members.assigned == 0 && members.listed == 0
+            && result.final_host_member == Some(false) {
+            result.reached_empty = true;
+            break;
+        }
+        if result.samples >= result.maximum_samples { break; }
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() { break; }
+        std::thread::sleep(interval.min(remaining));
+    }
+    result.elapsed_ms = start.elapsed().as_millis();
+    result
+}
+
 // One fixed-capacity query. PID comparisons are numeric classifications only;
 // they do not claim a held identity for a listed member after root-handle close.
 #[repr(C)]
@@ -161,7 +250,7 @@ pub(crate) unsafe fn process_id(process: HANDLE) -> Option<u32> {
     let id = unsafe { GetProcessId(process) };
     (id != 0).then_some(id)
 }
-unsafe fn member_snapshot(job: HANDLE, root_id: Option<u32>) -> MemberSnapshot {
+unsafe fn member_snapshot(job: HANDLE, root_id: Option<u32>, classify_other: bool) -> MemberSnapshot {
     let mut buffer: ProcessIdBuffer = unsafe { zeroed() };
     let mut returned_bytes = 0u32;
     let ok = unsafe { QueryInformationJobObject(job,
@@ -187,7 +276,7 @@ unsafe fn member_snapshot(job: HANDLE, root_id: Option<u32>) -> MemberSnapshot {
     }
     // The original accounting/list values above are never replaced. Opening a
     // process itself retains a reference, so no later settlement is inferred.
-    let other_observation = if complete && root_id.is_some() && other == 1 {
+    let other_observation = if classify_other && complete && root_id.is_some() && other == 1 {
         other_id.map(|id| unsafe { observe_one_member(job, id) })
     } else { None };
     MemberSnapshot { query_ok: ok, query_error: error, returned_bytes, assigned: buffer.assigned,
