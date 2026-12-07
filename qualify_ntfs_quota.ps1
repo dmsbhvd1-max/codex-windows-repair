@@ -50,6 +50,7 @@ $success = $false
 $phase = 'COMPILE_FINITE_IO'
 $errorCode = 0
 $cases = [Collections.Generic.List[object]]::new()
+$fileAclObservations = [Collections.Generic.List[object]]::new()
 $limit = 2097152L
 
 Add-Type -TypeDefinition @'
@@ -179,9 +180,21 @@ function NewOwnedProbeFile([string]$path) {
     RequireProbe ($path.StartsWith($volumeRoot, [StringComparison]::OrdinalIgnoreCase)) 'OUTPUT_ROOT'
     [IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None).Dispose()
     $acl = Get-Acl -LiteralPath $path
+    $modify = [Security.AccessControl.FileSystemRights]::Modify
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $beforeRules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    $beforeAllow = @($beforeRules | Where-Object { $_.IdentityReference.Value -eq $quotaOwner.SID.Value -and $_.AccessControlType -eq $allow -and ($_.FileSystemRights -band $modify) -eq $modify }).Count
+    $denyCount = @($beforeRules | Where-Object { $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny }).Count
     $acl.SetOwner($quotaOwner.SID)
+    # Grant only the intended fresh identity on this just-created test file.
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($quotaOwner.SID,$modify,$allow))
     Set-Acl -LiteralPath $path -AclObject $acl
-    RequireProbe ((Get-Acl -LiteralPath $path).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $quotaOwner.SID.Value) 'FILE_OWNER_MISMATCH'
+    $readback = Get-Acl -LiteralPath $path
+    $ownerMatches = $readback.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $quotaOwner.SID.Value
+    $afterAllow = @($readback.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq $quotaOwner.SID.Value -and $_.AccessControlType -eq $allow -and ($_.FileSystemRights -band $modify) -eq $modify }).Count
+    $fileAclObservations.Add([ordered]@{file=[IO.Path]::GetFileName($path);before_matching_allow_rules=$beforeAllow;before_deny_rules=$denyCount;after_explicit_matching_allow_rules=$afterAllow;owner_matches=$ownerMatches})
+    RequireProbe ($ownerMatches) 'FILE_OWNER_MISMATCH'
+    RequireProbe ($afterAllow -ge 1) 'EXPLICIT_FILE_MODIFY_GRANT_REQUIRED'
 }
 function ReleaseProbeCom([ref]$reference) {
     $value = $reference.Value
@@ -366,7 +379,7 @@ try {
         source_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
-        case_count=$cases.Count;cases=$cases.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
+        case_count=$cases.Count;cases=$cases.ToArray();file_acl_observations=$fileAclObservations.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
         current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
         cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
