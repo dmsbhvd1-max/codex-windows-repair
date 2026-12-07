@@ -4,6 +4,7 @@ on:
     branches: [recovery-20261207]
     paths:
       - capture.patch
+      - release-lock.patch
       - .github/workflows/windows-repair.yml
   workflow_dispatch:
 permissions:
@@ -55,11 +56,22 @@ jobs:
           $expected = @('codex-rs/core/src/exec.rs','codex-rs/windows-sandbox-rs/src/elevated_impl.rs','codex-rs/windows-sandbox-rs/src/lib.rs')
           $actual = @(git diff --name-only)
           if (@(Compare-Object $expected $actual).Count -ne 0) { throw 'Unexpected modified paths' }
+          $originalLockHash = (Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()
+          $lockPatch = Join-Path $inputs 'release-lock.patch'
+          if ((Get-FileHash $lockPatch -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'd12d30883acab0b1cd4b8c842bfb042b2892b04cc06335497f1beefaed39eef2') { throw 'Lock patch mismatch' }
+          git apply --check $lockPatch
+          git apply $lockPatch
+          if ((Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant() -ne '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb') { throw 'Derived lock mismatch' }
+          git diff --check
+          $expected += 'codex-rs/Cargo.lock'
+          if (@(Compare-Object $expected @(git diff --name-only)).Count -ne 0) { throw 'Unexpected derived source paths' }
           $evidence = Join-Path $env:RUNNER_TEMP 'repair-evidence'
           New-Item -ItemType Directory -Path $evidence | Out-Null
           "REPAIR_EVIDENCE=$evidence" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           Copy-Item $patch (Join-Path $evidence 'capture.patch')
-          [ordered]@{status='INPUTS_VERIFIED';input_commit=$env:GITHUB_SHA;upstream_commit=$env:STABLE_GIT_COMMIT;patch_sha256=$patchHash;lock_sha256=(Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant();target='x86_64-pc-windows-msvc';run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageVersion;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $evidence 'inputs.json') -Encoding utf8
+          Copy-Item $lockPatch (Join-Path $evidence 'release-lock.patch')
+          Copy-Item codex-rs/Cargo.lock (Join-Path $evidence 'Cargo.lock')
+          [ordered]@{status='INPUTS_VERIFIED';input_commit=$env:GITHUB_SHA;upstream_commit=$env:STABLE_GIT_COMMIT;patch_sha256=$patchHash;original_lock_sha256=$originalLockHash;lock_sha256=(Get-FileHash codex-rs/Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant();lock_change='161 local package versions only; external dependencies unchanged';target='x86_64-pc-windows-msvc';run_id=$env:GITHUB_RUN_ID;run_attempt=$env:GITHUB_RUN_ATTEMPT;runner_image=$env:ImageVersion;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $evidence 'inputs.json') -Encoding utf8
           git diff --stat
       - name: Install and verify pinned Rust compiler
         working-directory: codex-rs
