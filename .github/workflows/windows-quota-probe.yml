@@ -34,7 +34,7 @@ jobs:
           if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Source commit mismatch' }
           $probe = Join-Path $inputs 'qualify_ntfs_quota.ps1'
           $hash = (Get-FileHash -LiteralPath $probe -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne '527728b3e08548cc49ffff8952d8283565f74fcef0210833998a8e3dce54c24b') { throw 'Probe source mismatch' }
+          if ($hash -ne '787540bb44637f223345de0251ad97f17acc120b8c2ef8e19d699dd9564a7f21') { throw 'Probe source mismatch' }
           $tokens = $null
           $errors = $null
           [Management.Automation.Language.Parser]::ParseFile($probe,[ref]$tokens,[ref]$errors) | Out-Null

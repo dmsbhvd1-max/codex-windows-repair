@@ -29,6 +29,8 @@ RequireProbe (-not (Test-Path -LiteralPath $probeRoot) -and -not (Test-Path -Lit
 [IO.Directory]::CreateDirectory($evidence) | Out-Null
 $image = Join-Path $probeRoot 'owned-test.vhd'
 $createScript = Join-Path $probeRoot 'create-only.txt'
+$attachScript = Join-Path $probeRoot 'attach-owned-only.txt'
+$explicitAttachFilterConfigured = $false
 $quota = $null
 $quotaUser = $null
 $quotaOwner = $null
@@ -237,9 +239,19 @@ try {
     & "$env:SystemRoot\System32\diskpart.exe" /s $createScript | Out-Null
     RequireProbe ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $image -PathType Leaf)) 'CREATE_VHD_FAILED'
     RequireProbe ((Get-Item -LiteralPath $image).Length -ge 67108864 -and (Get-Item -LiteralPath $image).Length -le 68157440) 'VHD_FILE_BOUND'
-    $phase = 'ATTACH_OWNED_VHD'
+    $phase = 'PREPARE_EXACT_VHD_USER_FILTER'
+    RequireProbe ($quotaOwner.SID.Value -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-[0-9]+$') 'FRESH_LOCAL_OWNER_SID_SHAPE'
+    $attachFilter = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;$($quotaOwner.SID.Value))"
+    # A VHD user filter is separate from each NTFS file's permission checks.
+    # Only this owned image, SYSTEM, administrators and the fresh test SID are named.
+    [IO.File]::WriteAllText($attachScript,"select vdisk file=`"$image`"`r`nattach vdisk sd=$attachFilter`r`nexit`r`n")
+    # DiskPart requires at least 15 seconds between consecutive scripts.
+    Start-Sleep -Seconds 15
+    $phase = 'ATTACH_OWNED_VHD_EXPLICIT_USER_FILTER'
     $mountAttempted = $true
-    Mount-DiskImage -ImagePath $image -StorageType VHD -Access ReadWrite -NoDriveLetter | Out-Null
+    & "$env:SystemRoot\System32\diskpart.exe" /s $attachScript | Out-Null
+    RequireProbe ($LASTEXITCODE -eq 0) 'ATTACH_VHD_FAILED'
+    $explicitAttachFilterConfigured = $true
     $phase = 'VERIFY_ATTACHED_OWNED_VHD'
     $disk = GetOwnedProbeDisk
     RequireProbe ($disk.PartitionStyle -eq 'RAW') 'FRESH_RAW_DISK_REQUIRED'
@@ -380,6 +392,7 @@ try {
         source_sha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
         runner_image=$env:ImageVersion;os_version=[Environment]::OSVersion.Version.ToString();powershell=$PSVersionTable.PSVersion.ToString()
         case_count=$cases.Count;cases=$cases.ToArray();file_acl_observations=$fileAclObservations.ToArray();last_phase=$phase;error_hresult=$errorCode;failure_code=$failureCode;failure_type=$failureType;failure_line=$failureLine;failure_category=$failureCategory;inner_hresult=$innerHresult;exception_chain=$exceptionChain;last_observation=$lastObservation
+        explicit_attach_user_filter_configured=$explicitAttachFilterConfigured;attach_filter_scope='SYSTEM_ADMINISTRATORS_AND_FRESH_TEST_SID_ONLY';attach_filter_effective_descriptor_readback=$false
         vhd_capacity_bytes=67108864;quota_limit_bytes=$limit;owned_vhd_detached=$detached;owned_vhd_removed=$removed;com_handles_released=$comReleased
         current_owner_system_volume_quota_changed=$false;user_account_created=$accountCreated;owned_user_removed=$accountRemoved;user_token_closed=$tokenClosed;nonadmin_token_identity_verified=$userIdentityVerified;original_host_tested=$false
         cumulative_write_quota_proved=$false;private_profile_confinement_proved=$false;controller_output_composition_proved=$false
