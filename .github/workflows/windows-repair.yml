@@ -9,6 +9,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: windows-capture-repair-qualification
   cancel-in-progress: false
@@ -16,7 +17,7 @@ jobs:
   qualify:
     if: github.event.repository.visibility == 'public'
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
@@ -31,7 +32,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid build identity' }
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$') { throw 'Invalid build identity' }
           $inputs = Join-Path $env:RUNNER_TEMP 'repair-public-inputs'
           git init $inputs
           git -C $inputs config core.autocrlf false
@@ -92,22 +93,75 @@ jobs:
         uses: ./.github/actions/setup-rusty-v8
         with:
           target: x86_64-pc-windows-msvc
-      - name: Run focused capture unit tests
+      - name: Download retained passing helper tests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows-capture-repair-47782727712-1
+          run-id: 47782727712
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/retained-helper-tests
+      - name: Verify and reuse the three passing tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $retained = Join-Path $env:RUNNER_TEMP 'retained-helper-tests'
+          $pins = @{
+            'inputs.json' = 'eb00463141527d77de7b60ad86d34a596415386c9e4a0a3953c7c9bc990984f8'
+            'capture-tests.log' = '12572b013d61735e43a52058483d84dcda2d990698be194cb3a05cb1ac817336'
+            'capture-tests-result.txt' = '4f85d29493f71176a65a754eb9a0fa0c04195808cc153b5eb9101999de94774d'
+            'rustc.txt' = 'abdc1bc489c2aeee378732c66ad4b8944a35a36ec49db3aaba933c5143547a6e'
+            'capture.patch' = '3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf'
+            'Cargo.lock' = '49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb'
+          }
+          foreach ($name in $pins.Keys) {
+            if ((Get-FileHash (Join-Path $retained $name) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$name]) { throw 'Retained test identity mismatch' }
+          }
+          if ((Get-FileHash (Join-Path $env:REPAIR_EVIDENCE 'rustc.txt') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins['rustc.txt']) { throw 'Current compiler differs from retained tests' }
+          $prior = Get-Content (Join-Path $retained 'inputs.json') -Raw | ConvertFrom-Json
+          if ($prior.input_commit -ne '80f3995c66c547b18333f0eb2a8b19c8153d18df' -or $prior.upstream_commit -ne $env:STABLE_GIT_COMMIT -or $prior.run_id -ne '47782727712' -or $prior.patch_sha256 -ne $pins['capture.patch'] -or $prior.lock_sha256 -ne $pins['Cargo.lock']) { throw 'Retained source binding mismatch' }
+          $log = Get-Content (Join-Path $retained 'capture-tests.log') -Raw
+          if ($log -notmatch 'test result: ok\. 3 passed; 0 failed; 0 ignored;') { throw 'Retained helper tests did not pass' }
+          Copy-Item (Join-Path $retained 'capture-tests.log') (Join-Path $env:REPAIR_EVIDENCE 'retained-capture-tests.log')
+          [ordered]@{status='REUSED_THREE_PASSING_HELPER_TESTS';source_run='47782727712';source_input_commit=$prior.input_commit;tests_passed=3;new_tests_run=0;capture_tests_log_sha256=$pins['capture-tests.log'];rustc_sha256=$pins['rustc.txt'];patch_sha256=$pins['capture.patch'];lock_sha256=$pins['Cargo.lock'];original_host_tested=$false} | ConvertTo-Json | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'retained-helper-tests.json') -Encoding utf8
+      - name: Build and freeze backend helper binaries first
+        timeout-minutes: 30
         working-directory: codex-rs
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo +1.95.0-x86_64-pc-windows-msvc test --locked --release --target x86_64-pc-windows-msvc -p codex-windows-sandbox --lib capture_bytes_tests -- --nocapture 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'capture-tests.log')
-          if ($LASTEXITCODE -ne 0) { throw 'Capture tests failed' }
-          $log = Get-Content (Join-Path $env:REPAIR_EVIDENCE 'capture-tests.log') -Raw
-          if ($log -notmatch 'test result: ok\. 3 passed; 0 failed;') { throw 'Expected three capture tests did not pass' }
-          'PASS: 3 capture helper tests; full backend qualification pending' | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'capture-tests-result.txt')
-      - name: Build CLI and upstream companion binaries
+          cargo +1.95.0-x86_64-pc-windows-msvc build --locked --release --timings --target x86_64-pc-windows-msvc --bin codex-windows-sandbox-setup --bin codex-command-runner 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'helpers-build.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Helper build failed' }
+          $release = Join-Path $PWD 'target/x86_64-pc-windows-msvc/release'
+          $helpers = Join-Path $env:RUNNER_TEMP 'repair-helpers'
+          $stage = Join-Path $helpers 'binaries'
+          New-Item -ItemType Directory -Path $stage | Out-Null
+          foreach ($name in @('codex-windows-sandbox-setup','codex-command-runner')) {
+            Copy-Item (Join-Path $release "$name.exe") $stage
+            $pdb = Join-Path $release ($name.Replace('-','_') + '.pdb')
+            if (-not (Test-Path $pdb)) { $pdb = Join-Path $release "$name.pdb" }
+            if (-not (Test-Path $pdb)) { throw 'Missing helper symbols' }
+            Copy-Item $pdb (Join-Path $stage "$name.pdb")
+          }
+          Copy-Item (Join-Path $env:REPAIR_EVIDENCE 'inputs.json') $helpers
+          Copy-Item (Join-Path $env:REPAIR_EVIDENCE 'rustc.txt') $helpers
+          Copy-Item (Join-Path $env:REPAIR_EVIDENCE 'retained-helper-tests.json') $helpers
+          Copy-Item ../LICENSE (Join-Path $helpers 'UPSTREAM-LICENSE')
+          $files = @(Get-ChildItem $stage -File | Sort-Object Name | ForEach-Object { [ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} })
+          if ($files.Count -ne 4) { throw 'Helper output allowlist mismatch' }
+          [ordered]@{status='BUILT_HELPERS_WITH_RETAINED_TESTS';upstream_commit=$env:STABLE_GIT_COMMIT;input_commit=$env:GITHUB_SHA;run_id=$env:GITHUB_RUN_ID;patch_sha256='3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf';lock_sha256='49575eeb44a747925fd1acef51bff88316f728b77d7f63d989835c8623c344cb';helper_tests_source_run='47782727712';files=$files;signed_release=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $helpers 'helper-build-receipt.json') -Encoding utf8
+      - name: Preserve helper binaries before the long build
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-capture-helpers-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repair-helpers/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build remaining CLI and companion binaries
+        timeout-minutes: 200
         working-directory: codex-rs
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo +1.95.0-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc --bin codex --bin codex-code-mode-host --bin codex-responses-api-proxy --bin codex-windows-sandbox-setup --bin codex-windows-sandbox-service --bin codex-command-runner --bin codex-app-server 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'build.log')
+          cargo +1.95.0-x86_64-pc-windows-msvc build --locked --release --timings --target x86_64-pc-windows-msvc --bin codex --bin codex-code-mode-host --bin codex-responses-api-proxy --bin codex-windows-sandbox-service --bin codex-app-server 2>&1 | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'build.log')
           if ($LASTEXITCODE -ne 0) { throw 'Native build failed' }
       - name: Record binary hashes and version smoke check
         working-directory: codex-rs
@@ -118,7 +172,18 @@ jobs:
           $stage = Join-Path $env:REPAIR_EVIDENCE 'binaries'
           New-Item -ItemType Directory -Path $stage | Out-Null
           $names = @('codex','codex-code-mode-host','codex-responses-api-proxy','codex-windows-sandbox-setup','codex-windows-sandbox-service','codex-command-runner','codex-app-server')
+          $helperRoot = Join-Path $env:RUNNER_TEMP 'repair-helpers'
+          $helperReceiptPath = Join-Path $helperRoot 'helper-build-receipt.json'
+          $helperReceipt = Get-Content $helperReceiptPath -Raw | ConvertFrom-Json
+          foreach ($file in $helperReceipt.files) {
+            if ((Get-FileHash (Join-Path $helperRoot "binaries/$($file.name)") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $file.sha256) { throw 'Frozen helper changed' }
+          }
           foreach ($name in $names) {
+            if ($name -in @('codex-windows-sandbox-setup','codex-command-runner')) {
+              Copy-Item (Join-Path $helperRoot "binaries/$name.exe") $stage
+              Copy-Item (Join-Path $helperRoot "binaries/$name.pdb") $stage
+              continue
+            }
             Copy-Item (Join-Path $release "$name.exe") $stage
             $pdb = Join-Path $release ($name.Replace('-','_') + '.pdb')
             if (-not (Test-Path $pdb)) { $pdb = Join-Path $release "$name.pdb" }
@@ -128,8 +193,9 @@ jobs:
           & (Join-Path $stage 'codex.exe') --version | Tee-Object (Join-Path $env:REPAIR_EVIDENCE 'codex-version.txt')
           if ($LASTEXITCODE -ne 0) { throw 'Version smoke check failed' }
           Copy-Item ../LICENSE (Join-Path $env:REPAIR_EVIDENCE 'UPSTREAM-LICENSE')
+          Copy-Item $helperReceiptPath (Join-Path $env:REPAIR_EVIDENCE 'helper-build-receipt.json')
           $files = @(Get-ChildItem $stage -File | Sort-Object Name | ForEach-Object { [ordered]@{name=$_.Name;bytes=$_.Length;sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} })
-          [ordered]@{status='BUILT_HELPER_TESTS_PASSED';upstream_commit=$env:STABLE_GIT_COMMIT;input_commit=$env:GITHUB_SHA;patch_sha256='3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf';files=$files;signed_release=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'build-receipt.json') -Encoding utf8
+          [ordered]@{status='BUILT_WITH_RETAINED_HELPER_TESTS';helper_tests_source_run='47782727712';helper_build_receipt_sha256=(Get-FileHash $helperReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant();upstream_commit=$env:STABLE_GIT_COMMIT;input_commit=$env:GITHUB_SHA;patch_sha256='3ac741b73cd7740708f69d8ca56aa4d15e32f100950c6752a99c6e9c954dfdcf';files=$files;signed_release=$false;original_host_tested=$false;historical_crash_resolved=$false;installation_qualified=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $env:REPAIR_EVIDENCE 'build-receipt.json') -Encoding utf8
       - name: Preserve public build evidence
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
