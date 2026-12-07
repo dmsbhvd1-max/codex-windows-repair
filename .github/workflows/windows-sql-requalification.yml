@@ -1,0 +1,122 @@
+name: Qualify retained build against corrected SQL response contract
+on:
+  push:
+    branches: [recovery-20261207]
+    paths:
+      - qualify_windows_sql_compatibility_v2.py
+      - .github/workflows/windows-sql-requalification.yml
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: retained-build-sql-requalification
+  cancel-in-progress: false
+jobs:
+  sql:
+    if: github.event.repository.visibility == 'public'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Bind fresh hosted qualification and exact source
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          if ($env:GITHUB_REPOSITORY -ne 'dmsbhvd1-max/codex-windows-repair' -or $env:GITHUB_REF -ne 'refs/heads/recovery-20261207' -or $env:GITHUB_SHA -notmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_ATTEMPT -ne '1' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:ImageVersion -ne '20261129.326.1') { throw 'Fresh standard hosted job required' }
+          $inputs=Join-Path $env:RUNNER_TEMP 'sql-v2-public-inputs'
+          $evidence=Join-Path $env:RUNNER_TEMP 'sql-v2-evidence'
+          if ((Test-Path $inputs) -or (Test-Path $evidence)) { throw 'Fresh qualification paths required' }
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          git init $inputs
+          git -C $inputs config core.autocrlf false
+          git -C $inputs remote add origin "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git -C $inputs fetch --depth=1 origin $env:GITHUB_SHA
+          git -C $inputs checkout --detach FETCH_HEAD
+          if ((git -C $inputs rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Qualification input changed' }
+          $pins=@{
+            'qualify_windows_sql_compatibility_v2.py'='d2a433c6753a7186237546ba1a84bd4984b4915ecbe6017b465489d3b7157608'
+            'qualify_app_server_startup.py'='559795b8acccdb504eadaa297b19fb7520b7f0fdcb5db6454cc29ee011f27012'
+            'normalize_windows_sql_migrations.py'='6cb47e1ba84fd1a55f5c33f2afaaee633fa2160c4d0862307d09c8f4cc418eb8'
+          }
+          foreach($leaf in $pins.Keys) {
+            $p=Join-Path $inputs $leaf
+            if ((Get-Item $p).Length -gt 65536 -or (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$leaf]) { throw 'Qualification source identity mismatch' }
+          }
+          git init .
+          git config core.autocrlf false
+          git remote add origin https://github.com/openai/codex.git
+          git fetch --depth=1 origin 740e5af33c71225640e0c1c1555c514c2c93ab74
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne '740e5af33c71225640e0c1c1555c514c2c93ab74') { throw 'Public migration source changed' }
+          "SQL_V2_INPUTS=$inputs" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          [ordered]@{status='SQL_V2_INPUTS_VERIFIED';run_id=$env:GITHUB_RUN_ID;input_commit=$env:GITHUB_SHA;source_build_run='47897726534';source_build_commit='c762b455c21aee1cc13bf32f883a0ee16ef6c5e5';source_artifact=16105612133;source_archive_bytes=886680203;source_archive_sha256='c7895ed3d12d867f2d5cb7c1be5237fd7ee5582cbf07ee45def68ec58dcb1ea8';source_pins=$pins;runner_image=$env:ImageVersion;product_recompiled=$false;retained_tests_repeated=$false;installation_qualified=$false} | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $evidence 'qualification-inputs.json') -Encoding utf8
+      - name: Retrieve the already compiled original build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: windows-capture-repair-47897726534-1
+          run-id: 47897726534
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sql-v2-retained-build
+      - name: Verify frozen files and preserve the original failed result
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $root=Join-Path $env:RUNNER_TEMP 'sql-v2-retained-build'
+          $evidence=Join-Path $env:RUNNER_TEMP 'sql-v2-evidence'
+          $pins=@{
+            'build-receipt.json'='9ad44b5b6e7abd50aa2c8ef351ef063ff1558d8b754fbe0c25b96fa198cf573f'
+            'inputs.json'='9f3a99600951a7bccebb2eaa6550ab4f48b053f4566c02951d97d11721c41f6e'
+            'helper-build-receipt.json'='1fd94b0a02f9e11cec95b71be7732fb39330069aab26eb1de0494717ec802e27'
+            'windows-sql-migrations.json'='80b5f34c6ac7026f6cf6e6042383009a48451975952e181739638f97cfedccf4'
+            'windows-sql-startup-compatibility.json'='5b65f55c64e314da34d1ad453e7e62a4133031960fc75d8f245d807019ef4ad4'
+          }
+          foreach($leaf in $pins.Keys) {
+            $p=Join-Path $root $leaf
+            if ((Get-Item $p).Length -gt 65536 -or (Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$leaf]) { throw 'Retained metadata changed' }
+            Copy-Item $p (Join-Path $evidence ('retained-'+$leaf))
+            if ((Get-FileHash (Join-Path $evidence ('retained-'+$leaf)) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins[$leaf]) { throw 'Retained failure/metadata copy changed' }
+          }
+          $producerInputs=Get-Content (Join-Path $root 'inputs.json') -Raw | ConvertFrom-Json
+          $build=Get-Content (Join-Path $root 'build-receipt.json') -Raw | ConvertFrom-Json
+          $failure=Get-Content (Join-Path $root 'windows-sql-startup-compatibility.json') -Raw | ConvertFrom-Json
+          if ($producerInputs.run_id -ne '47897726534' -or $producerInputs.input_commit -ne 'c762b455c21aee1cc13bf32f883a0ee16ef6c5e5' -or $build.input_commit -ne $producerInputs.input_commit -or $build.upstream_commit -ne '740e5af33c71225640e0c1c1555c514c2c93ab74' -or $build.status -ne 'BUILT_WITH_RETAINED_HELPER_TESTS') { throw 'Retained producer run mismatch' }
+          if ($failure.status -ne 'NOT_PASSED' -or $failure.failure_type -ne 'RuntimeError' -or $failure.failure_code -ne 'synthetic_policy_response') { throw 'Original failure must stay failed' }
+          $names=@('codex','codex-code-mode-host','codex-responses-api-proxy','codex-windows-sandbox-setup','codex-windows-sandbox-service','codex-command-runner','codex-app-server')
+          $expected=@($names | ForEach-Object { "$_.exe"; "$_.pdb" })
+          if ($build.files.Count -ne 14 -or (@(Compare-Object $expected @($build.files.name)).Count) -ne 0 -or (@(Compare-Object $expected @(Get-ChildItem (Join-Path $root 'binaries') -Force | ForEach-Object Name)).Count) -ne 0) { throw 'Complete fourteen-file manifest required' }
+          foreach($entry in $build.files) {
+            $p=Join-Path $root "binaries/$($entry.name)"
+            $f=Get-Item -LiteralPath $p
+            if (($f.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $f.Length -ne $entry.bytes -or (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256) { throw 'Retained executable/symbol changed' }
+          }
+          python -I -S (Join-Path $env:SQL_V2_INPUTS 'normalize_windows_sql_migrations.py') --root $PWD --output (Join-Path $evidence 'windows-sql-migrations.json')
+          if ($LASTEXITCODE -ne 0 -or (Get-FileHash (Join-Path $evidence 'windows-sql-migrations.json') -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pins['windows-sql-migrations.json']) { throw 'Recreated public SQL source differs from build' }
+          [ordered]@{status='RETAINED_BUILD_VERIFIED_FOR_ONE_CORRECTED_FIXTURE';files_verified=14;original_failure_preserved=$true;retained_build_run=$producerInputs.run_id;retained_build_commit=$build.input_commit;retained_build_receipt_sha256=$pins['build-receipt.json'];previous_compatibility_sha256=$pins['windows-sql-startup-compatibility.json'];recompiled=$false;tests_repeated=$false;installation_qualified=$false} | ConvertTo-Json | Set-Content (Join-Path $evidence 'retained-build-verification.json') -Encoding utf8
+      - name: Run only the corrected synthetic migration startup check
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference='Stop'
+          $PSNativeCommandUseErrorActionPreference=$true
+          $root=Join-Path $env:RUNNER_TEMP 'sql-v2-retained-build'
+          $evidence=Join-Path $env:RUNNER_TEMP 'sql-v2-evidence'
+          python -I -S (Join-Path $env:SQL_V2_INPUTS 'qualify_windows_sql_compatibility_v2.py') --source $PWD --manifest (Join-Path $evidence 'windows-sql-migrations.json') --executable (Join-Path $root 'binaries/codex.exe') --build-receipt (Join-Path $root 'build-receipt.json') --engine (Join-Path $env:SQL_V2_INPUTS 'qualify_app_server_startup.py') --fixture (Join-Path $env:RUNNER_TEMP 'sql-compat-v2-synthetic-profile') --result (Join-Path $evidence 'windows-sql-startup-compatibility-v2.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Corrected SQL fixture did not pass' }
+      - name: Preserve only named synthetic qualification receipts
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: windows-sql-requalification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sql-v2-evidence/qualification-inputs.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-build-receipt.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-inputs.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-helper-build-receipt.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-windows-sql-migrations.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-windows-sql-startup-compatibility.json
+            ${{ runner.temp }}/sql-v2-evidence/windows-sql-migrations.json
+            ${{ runner.temp }}/sql-v2-evidence/retained-build-verification.json
+            ${{ runner.temp }}/sql-v2-evidence/windows-sql-startup-compatibility-v2.json
+          if-no-files-found: warn
+          retention-days: 7
