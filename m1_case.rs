@@ -1,4 +1,4 @@
-//! Inactive M1-only case V5. Include as a child module of retained_backend_tests.
+//! Inactive M1-only case V6. Include as a child module of retained_backend_tests.
 //! Preserve disposable directories if capture unwinds or Job settlement is unknown.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use crate::m1_capture_observation as obs;
 
 #[test]
-fn legacy_m1_simultaneous_capture_attribution() {
+fn legacy_m1_simultaneous_capture_attribution_v6() {
     require_disposable_runner();
     require_staged_helpers();
     let _account_guard = WindowsSandboxAccountTestGuard::acquire().expect("sandbox account lock");
@@ -76,6 +76,15 @@ fn legacy_m1_simultaneous_capture_attribution() {
         slots[1].as_ref().is_some_and(|r| r.is_ok()),
         slots[2].as_ref().is_some_and(|r| r.is_ok()),
         baseline.is_some(), after.is_some(), active_peak.is_some(), during, failures);
+    // Preserve exact structural boundary values before the unchanged refusal.
+    // No path, output payload, identity token, or process command is emitted.
+    println!("M1_BOUNDARY initial_root={:?} exit_root={:?} drained_active={:?} host_before={:?} host_exit={:?} host_drained={:?}",
+        slots[0].as_ref().and_then(|r| r.as_ref().ok()).and_then(|s| s.root_is_member),
+        slots[1].as_ref().and_then(|r| r.as_ref().ok()).and_then(|s| s.root_is_member),
+        slots[2].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.active_processes),
+        slots[0].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member),
+        slots[1].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member),
+        slots[2].as_ref().and_then(|r| r.as_ref().ok()).map(|s| s.capture_host_is_member));
     assert!(settled && ready, "M1 settlement or producer marker missing");
     assert!(capture.is_ok(), "M1 capture failed; diagnostics withheld");
     let capture = capture.unwrap_or_else(|_| unreachable!());

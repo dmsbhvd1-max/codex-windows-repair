@@ -1,4 +1,4 @@
-name: Qualify one new finite Windows capture attribution test
+name: Qualify M1 V6 boundary observations
 on:
   push:
     branches: [recovery-20261207]
@@ -52,11 +52,11 @@ jobs:
             'release-lock.patch'='d12d30883acab0b1cd4b8c842bfb042b2892b04cc06335497f1beefaed39eef2'
             'm1-test-only.patch'='74c210642155a264040529aea9298a2b1ee3908c3cd1cc816a3d25e4216d719f'
             'm1_retained_backend_tests.rs'='d1ff3fdc0f58cee31b8daeadd6713959c46d38785e4ff265b14a7ebdf16adbb0'
-            'm1_case.rs'='f1ac1b9125803ed97be60dbd15ffae0adb42bdd8e218f5329711d7d6df723e5d'
+            'm1_case.rs'='8b58aeab07b85ebe7e01d34504e929765e6c0d79eb717c4543c60a5cda7e6383'
             'm1_capture_observation.rs'='950f391ec9303e2355978c0036eec7d507e70f3c47eb5fa2ec3d525a5f730c0a'
             'm1_observe.rs'='6da2cfa6b8ef2b23eba6f867c58e1196934ac750464059c988591afd2192054d'
             'm1_capture_child.rs'='2d31fa65432e66ed10af291df5917d3c17ec1e77dac46d83d6edeedbaa253fb5'
-            'qualify_m1_capture.ps1'='83fba46f95e77e81d9193b5190644ef9f1d8298ab16ea9a6e32c7c554ba952ca'
+            'qualify_m1_capture.ps1'='7feb129874313093f152c7ddd69a08c95174b505b7400b46a8dd77f3dfecd720'
           }
           foreach($leaf in $pins.Keys) {
             $p=Join-Path $inputs $leaf

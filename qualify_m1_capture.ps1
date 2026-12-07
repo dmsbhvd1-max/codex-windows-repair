@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $evidence = Join-Path $env:RUNNER_TEMP 'm1-evidence'
 $raw = Join-Path $env:RUNNER_TEMP 'm1-private-output'
-$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution'
+$name = 'retained_backend_tests::m1_case::legacy_m1_simultaneous_capture_attribution_v6'
 function PutJson([string]$name, $value) {
     $p = Join-Path $evidence $name
     $b = [Text.UTF8Encoding]::new($false).GetBytes(($value | ConvertTo-Json -Depth 8))
@@ -100,7 +100,7 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
             $line = $original
             $prefix = "test $name ... "
             if ($line.StartsWith($prefix)) { $line = $line.Substring($prefix.Length) }
-            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
+            if ($line -cmatch '^M1_(PRECHECK|OBSERVATION_STATUS|BOUNDARY|ATTRIBUTION|MEASUREMENT|DISPOSITION) [A-Za-z0-9_ ={},:()?]+$') {
                 $safe.Add($line)
             } elseif ($line -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$') {
                 $passSummaries++
@@ -113,6 +113,7 @@ foreach ($leaf in @('stdout.log','stderr.log')) {
     } finally { if ($null -ne $stream) { $stream.Dispose() } }
 }
 $checks = @(
+    @($safe | Where-Object { $_ -ceq 'M1_BOUNDARY initial_root=Some(true) exit_root=Some(true) drained_active=Some(0) host_before=Some(false) host_exit=Some(false) host_drained=Some(false)' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_PRECHECK held_job_settled=true ready=true cleanup_not_attempted=true' }).Count -eq 1
     @($safe | Where-Object { $_ -cmatch '^M1_OBSERVATION_STATUS before=true exit=true drained=true baseline=true after=true active=true active_samples=[1-9][0-9]* failures=0$' }).Count -eq 1
     @($safe | Where-Object { $_ -ceq 'M1_ATTRIBUTION capture_host_outside_held_job=true' }).Count -eq 1
